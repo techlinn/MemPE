@@ -1,9 +1,22 @@
 use std::ops::Range;
+use std::path::Path;
 
 use super::tables::relocate;
+use super::{Origin, PackerReport};
+use crate::AppResult;
 use crate::pe::bytes::read_u32;
 use crate::pe::parse::parse_memory_image;
-use crate::pe::{DIRECTORY_COUNT, Rva, SECURITY_DIRECTORY};
+use crate::pe::{BASERELOC_DIRECTORY, DIRECTORY_COUNT, Rva, SECURITY_DIRECTORY};
+use crate::rebuild::EntryPointRva;
+
+pub(crate) type StartAtEntry = dyn Fn(&Path) -> AppResult<ImageAtEntry>;
+
+// a second copy of the file, read where the packer handed over to the program
+pub(crate) struct ImageAtEntry {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) base: usize,
+    pub(crate) entry: EntryPointRva,
+}
 
 pub(crate) struct FreshCopy {
     pub(crate) bytes: Vec<u8>,
@@ -41,10 +54,7 @@ pub(crate) fn with_initial_data(
     let kept = (0..DIRECTORY_COUNT)
         .filter(|index| *index != SECURITY_DIRECTORY) // a file offset, not an rva
         .filter_map(|index| model.directory(restored, index))
-        .map(|directory| {
-            let start = directory.rva().as_usize();
-            start..start.saturating_add(directory.size() as usize)
-        })
+        .map(|directory| directory.range())
         .chain(left_alone.iter().cloned())
         .collect::<Vec<_>>();
 
@@ -84,4 +94,51 @@ pub(crate) fn with_initial_data(
         changed,
         left_in_entry_section,
     })
+}
+
+// for packers whose own loader decrypts the program's sections: the starting data comes from a second copy of
+// the file, stopped where the program begins
+pub(crate) fn from_copy_at_entry(
+    memory: &[u8],
+    restored: &[u8],
+    origin: &Origin<'_>,
+    end: usize,
+    report: &mut PackerReport,
+) -> Option<FreshCopy> {
+    let image = parse_memory_image(restored).ok()?;
+    let start = match origin.image_at_entry()? {
+        Ok(start) => start,
+        Err(error) => {
+            report.notes.push(format!(
+                "no fresh copy: a second copy of the file did not stop at the entry point: {error}"
+            ));
+            return None;
+        }
+    };
+
+    // a fixup table behind the program is the packer's, without the program's pointers
+    let own_fixups = image
+        .model()
+        .directory(restored, BASERELOC_DIRECTORY)
+        .is_some_and(|table| table.rva().as_usize() < end);
+
+    if start.base != origin.base && !own_fixups {
+        report.notes.push(
+            "no fresh copy: the second copy of the file loaded at another address, and the program's own fixups are unknown".to_owned(),
+        );
+        return None;
+    }
+
+    let initial = InitialData {
+        bytes: &start.bytes,
+        base: start.base,
+    };
+    let fresh = with_initial_data(memory, restored, initial, origin.base, end, &[]);
+
+    if fresh.is_some() {
+        report.notes.push(
+            "the fresh copy's starting data was read from a second copy of the file, stopped before the program's code ran".to_owned(),
+        );
+    }
+    fresh
 }

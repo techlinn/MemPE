@@ -216,6 +216,10 @@ impl PackerReport {
             .map(|finding| finding.state)
     }
 
+    pub(crate) fn mentions(&self, part: Part) -> bool {
+        self.findings.iter().any(|finding| finding.part == part)
+    }
+
     pub(crate) fn restored_anything(&self) -> bool {
         self.findings.iter().any(|finding| finding.state.rewrote())
     }

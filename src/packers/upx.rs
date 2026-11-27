@@ -1116,7 +1116,7 @@ fn restore_debug_directory(
     };
 
     let start = directory.rva().as_usize();
-    let Some(table) = restored.get(start..start.saturating_add(directory.size() as usize)) else {
+    let Some(table) = restored.get(directory.range()) else {
         return;
     };
 

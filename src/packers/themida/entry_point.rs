@@ -2,8 +2,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 use super::{Functions, Packed, jumps_into, opens_section_or_follows_padding};
-use crate::pe::PeKind;
 use crate::pe::bytes::{read_pointer, write_u32};
+use crate::pe::{DLL_PROCESS_ATTACH, PeKind};
 use crate::unpack::tables::unique;
 use crate::unpack::x86::branches::{CALL_REL32, JUMP_REL32, rel32_target};
 use crate::unpack::x86::compiler_entry::{compiler_entry, msvc_startup_stub, sets_cookie};
@@ -160,9 +160,15 @@ impl Search<'_> {
         let packed = self.packed;
         let runner = packed.runner();
         let native: Vec<Range<u64>> = packed.code.iter().map(|range| packed.va(range)).collect();
-        let landings = runner.native_landings(runner.base + entry as u64, &native, &|found| {
-            found.len() == wanted
-        });
+        let loader_call = [runner.base, DLL_PROCESS_ATTACH, 0]; // how windows calls a dll's entry
+        let arguments = match packed.model().is_dll {
+            true => &loader_call[..],
+            false => &[],
+        };
+        let landings =
+            runner.native_landings(runner.base + entry as u64, arguments, &native, &|found| {
+                found.len() == wanted
+            });
         self.landings.insert((entry, wanted), landings.clone());
         landings
     }
@@ -174,15 +180,17 @@ impl Search<'_> {
         let [cookie, main] = landings[..] else {
             return None;
         };
-        if cookie.balanced || !main.balanced {
+        let x64 = packed.kind() == PeKind::Pe32Plus;
+        let dll = packed.model().is_dll;
+        let calls_main = dll && !x64; // the x86 dll stub calls dllmain_dispatch, the others jump
+        if cookie.balanced || main.balanced == calls_main {
             return None;
         }
         let cookie = usize::try_from(cookie.address.checked_sub(base)?).ok()?;
         let main = usize::try_from(main.address.checked_sub(base)?).ok()?;
 
-        let x64 = packed.kind() == PeKind::Pe32Plus;
         sets_cookie(restored, cookie, x64).then_some(())?;
-        let stub = msvc_startup_stub(entry, cookie, main, x64)?;
+        let stub = msvc_startup_stub(entry, cookie, main, x64, dll)?;
 
         let end = entry + stub.len();
         let overruns = Functions::read(restored, packed.model())

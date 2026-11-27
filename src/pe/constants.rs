@@ -38,6 +38,7 @@ pub(crate) const TLS_DIRECTORY: usize = 9;
 pub(crate) const LOAD_CONFIG_DIRECTORY: usize = 10;
 pub(crate) const BOUND_IMPORT_DIRECTORY: usize = 11;
 pub(crate) const IAT_DIRECTORY: usize = 12;
+pub(crate) const DLL_PROCESS_ATTACH: u64 = 1;
 pub(crate) const DELAY_IMPORT_DIRECTORY: usize = 13;
 pub(crate) const CLR_DIRECTORY: usize = 14;
 pub(crate) const RESERVED_DIRECTORY: usize = 15;

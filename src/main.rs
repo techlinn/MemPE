@@ -32,11 +32,13 @@ mod rebuild;
 mod report;
 mod unpack;
 
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use cli::{Command, Request};
 use console::Console;
+use dump::DumpOutcome;
 use dump::output_folder::{self, OutputFolder};
 pub(crate) use error::{AppError, AppResult, win32_status, windows_error};
 use launch::Session;
@@ -46,6 +48,7 @@ use report::{
     render_analysis, render_capture, render_launch, render_output, render_target, render_verdict,
     render_warnings, write_report_file,
 };
+use unpack::StartAtEntry;
 
 #[repr(u8)]
 enum Exit {
@@ -141,17 +144,23 @@ fn run(console: &Console, request: Request) -> ExitCode {
 
     render_capture(console, &capture, session.is_some());
 
-    finish_dump(
-        console,
-        &mut output,
+    let start_at_entry = move |path: &Path| launch::image_at_entry(path, timeout);
+    let mut outcome = dump::build(
         &target,
         capture,
         entry_point.or_else(|| session.as_ref().and_then(Session::entry_point)),
         only.as_ref(),
+        &mut output,
         session
-            .as_ref()
-            .is_some_and(|session| session.basis == LayoutBasis::NoPacker),
+            .is_none()
+            .then_some(&start_at_entry as &StartAtEntry), // a launch dump is already at the entry
     )
+    .finish();
+    outcome.stopped_without_packer = session
+        .as_ref()
+        .is_some_and(|session| session.basis == LayoutBasis::NoPacker);
+
+    report_dump(console, &mut output, &outcome)
 }
 
 fn render_stability(console: &Console, target: &TargetProcess) {
@@ -168,23 +177,12 @@ fn render_stability(console: &Console, target: &TargetProcess) {
     }
 }
 
-fn finish_dump(
-    console: &Console,
-    output: &mut OutputFolder,
-    target: &TargetProcess,
-    capture: capture::Capture,
-    entry_point: Option<rebuild::EntryPointRva>,
-    only: Option<&cli::ImageSelector>,
-    stopped_without_packer: bool,
-) -> ExitCode {
-    let mut outcome = dump::build(target, capture, entry_point, only, output).finish();
-    outcome.stopped_without_packer = stopped_without_packer;
-
-    render_output(console, output, &outcome);
-    render_analysis(console, &outcome);
-    render_warnings(console, &outcome);
-    render_verdict(console, &outcome);
-    write_report_file(console, output, &outcome);
+fn report_dump(console: &Console, output: &mut OutputFolder, outcome: &DumpOutcome) -> ExitCode {
+    render_output(console, output, outcome);
+    render_analysis(console, outcome);
+    render_warnings(console, outcome);
+    render_verdict(console, outcome);
+    write_report_file(console, output, outcome);
 
     match outcome.is_complete() {
         true => ExitCode::SUCCESS,

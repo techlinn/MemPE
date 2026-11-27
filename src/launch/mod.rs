@@ -38,6 +38,7 @@ use crate::pe::{self, CLR_DIRECTORY, PAGE_SIZE, PeKind};
 use crate::process::{DriveMap, FileIdentity};
 use crate::process::{LoadedModule, ProcessId, TargetProcess};
 use crate::rebuild::EntryPointRva;
+use crate::unpack::ImageAtEntry;
 use crate::windows_error;
 use crate::{AppError, AppResult};
 
@@ -90,6 +91,15 @@ impl Session {
 }
 
 pub(crate) fn launch(path: &Path, timeout: Duration) -> AppResult<Session> {
+    start(path, timeout)?.map_err(|error| {
+        AppError::new(format!(
+            "{error}; the process was ended and nothing was dumped"
+        ))
+    })
+}
+
+// outer error: nothing was started; inner: the copy started but never stopped where mempe wanted
+fn start(path: &Path, timeout: Duration) -> AppResult<AppResult<Session>> {
     let started = Instant::now();
     let subject = Subject::read(path)?;
     system_files::system_folders()?;
@@ -112,11 +122,10 @@ pub(crate) fn launch(path: &Path, timeout: Duration) -> AppResult<Session> {
         }
         Method::Debugger => Debuggee::new(&child, library.as_ref(), kind).run(deadline),
     };
-    let stopped = stopped.map_err(|error| {
-        AppError::new(format!(
-            "{error}; the process was ended and nothing was dumped"
-        ))
-    })?;
+    let stopped = match stopped {
+        Ok(stopped) => stopped,
+        Err(error) => return Ok(Err(error)),
+    };
     let library = library.and_then(|_| {
         Some(LoadedModule {
             name: path.file_name()?.to_string_lossy().into_owned(),
@@ -126,14 +135,14 @@ pub(crate) fn launch(path: &Path, timeout: Duration) -> AppResult<Session> {
         })
     });
 
-    Ok(Session {
+    Ok(Ok(Session {
         child,
         library,
         stop: stopped.stop,
         basis: stopped.basis,
         method,
         elapsed: started.elapsed(),
-    })
+    }))
 }
 
 struct Subject {
@@ -236,13 +245,20 @@ fn prepare(process: HANDLE, base: usize, library: bool) -> AppResult<Image> {
 }
 
 fn read_module(process: HANDLE, base: usize) -> AppResult<Vec<u8>> {
+    Ok(remote_memory::read_image(
+        process,
+        base,
+        image_size(process, base)?,
+    ))
+}
+
+fn image_size(process: HANDLE, base: usize) -> AppResult<usize> {
     let mut headers = [0u8; PAGE_SIZE];
     if !remote_memory::read(process, base, &mut headers) {
         return Err(AppError::new("could not read the program's headers"));
     }
 
-    let size = pe::parse::parse_disk_image(&headers)?.model().image_size as usize;
-    Ok(remote_memory::read_image(process, base, size))
+    Ok(pe::parse::parse_disk_image(&headers)?.model().image_size as usize)
 }
 
 struct HostedDll {
@@ -280,6 +296,28 @@ impl HostedDll {
         crate::process::mapped_file_name(process, base)
             .is_some_and(|path| path.eq_ignore_ascii_case(wanted)) // no file handle in the event
     }
+}
+
+pub(crate) fn image_at_entry(path: &Path, timeout: Duration) -> AppResult<ImageAtEntry> {
+    let session = start(path, timeout)??;
+    let entry = session.entry_point().ok_or_else(|| {
+        AppError::new("launch mode did not recognise the packer, so it stopped before the packer's loader ran")
+    })?;
+    let module = session
+        .target()?
+        .main_module
+        .ok_or_else(|| AppError::new("the started copy has no main image"))?;
+
+    let process = session.child.process.raw();
+    let size = image_size(process, module.base)?;
+    let bytes = remote_memory::read_whole_image(process, module.base, size)
+        .ok_or_else(|| AppError::new("part of the started copy's image could not be read"))?;
+
+    Ok(ImageAtEntry {
+        bytes,
+        base: module.base,
+        entry,
+    }) // dropping the session ends the copy
 }
 
 fn late() -> AppError {

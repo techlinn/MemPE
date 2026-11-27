@@ -149,7 +149,7 @@ fn bound_virtualized(
         }
 
         let end = runner
-            .native_landings(base + site as u64, &native, &returned)
+            .native_landings(base + site as u64, &[], &native, &returned)
             .as_deref()
             .and_then(<[Landing]>::last)
             .filter(|landing| landing.balanced)

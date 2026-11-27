@@ -96,10 +96,11 @@ impl StubRunner<'_> {
     pub(crate) fn native_landings(
         &self,
         start: u64,
+        arguments: &[u64],
         native: &[Range<u64>],
         enough: &dyn Fn(&[Landing]) -> bool,
     ) -> Option<Vec<Landing>> {
-        self.agreed(|cpu, seed| cpu.landings(start, native, enough, seed))
+        self.agreed(|cpu, seed| cpu.landings(start, arguments, native, enough, seed))
     }
 
     pub(crate) fn trampoline_target(&self, start: u64, packer: &Range<u64>) -> Option<u64> {
@@ -204,11 +205,7 @@ impl Cpu<'_> {
                 .map(|slot| frame_mark(seed, slot, self.bits))
                 .collect(),
         };
-        if self.bits == 32 {
-            for (slot, mark) in (1u64..).zip(&callers) {
-                self.write_mem(frame + slot * width, width as usize, *mark)?;
-            }
-        }
+        self.pass_call_arguments(frame, &callers)?;
         let argument = |value: u64| {
             let passed = |mark: &u64| *mark == value || mask(*mark, 4) == value; // a 32-bit argument zero-extends
             match callers.iter().position(passed) {
@@ -389,6 +386,7 @@ impl Cpu<'_> {
     fn landings(
         &mut self,
         start: u64,
+        arguments: &[u64],
         native: &[Range<u64>],
         enough: &dyn Fn(&[Landing]) -> bool,
         seed: u64,
@@ -396,6 +394,7 @@ impl Cpu<'_> {
         self.poison_registers(seed);
         let frame = self.gpr[RSP];
         self.gpr[RBP] = frame.checked_add(LOCALS_SPACE)?; // mid function locals
+        self.pass_call_arguments(frame, arguments)?;
         let mut found = Vec::new();
         let mut calls = CallStack::default();
         let mut inside = true;
@@ -438,6 +437,23 @@ impl Cpu<'_> {
         }
 
         None
+    }
+
+    // as a caller passes them: registers on x64, the stack above the return address on x86
+    fn pass_call_arguments(&mut self, frame: u64, arguments: &[u64]) -> Option<()> {
+        let width = u64::from(self.bits / 8);
+        for (index, argument) in arguments.iter().enumerate() {
+            match self.bits {
+                64 => self.gpr[*X64_ARGUMENTS.get(index)?] = *argument,
+                _ => self.write_mem(
+                    frame + (index as u64 + 1) * width,
+                    width as usize,
+                    *argument,
+                )?,
+            }
+        }
+
+        Some(())
     }
 
     fn trampoline_target(&mut self, start: u64, packer: &Range<u64>, seed: u64) -> Option<u64> {

@@ -11,19 +11,20 @@ use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
 
-pub(crate) use initial_data::FreshCopy;
+pub(crate) use initial_data::{FreshCopy, ImageAtEntry, StartAtEntry};
 pub(crate) use packer_report::{PackerId, PackerReport, Part, State};
 
+use crate::AppResult;
+use crate::pe::ProcessMemory;
 use crate::pe::bytes::read_pointer;
 use crate::pe::exports::ExportIndex;
 pub(crate) use crate::pe::import_list::{ImportedFunction, ModuleImports, NameHint, NameHints};
 use crate::pe::parse::{parse_disk_image, parse_memory_image};
-use crate::pe::process_memory::ProcessMemory;
 use crate::pe::{IMAGE_SCN_MEM_WRITE, PeModel};
 
 pub(crate) const PACKER_HEADER_BYTES: &str =
     "the packer's own bytes after the section table were cleared back to the linker's zero fill";
-pub(crate) use initial_data::{InitialData, with_initial_data};
+pub(crate) use initial_data::{InitialData, from_copy_at_entry, with_initial_data};
 pub(crate) use x86::{find_pattern, find_patterns, hex, pattern_at};
 
 const MAX_PACKED_FILE: u64 = 512 * 1024 * 1024;
@@ -41,6 +42,8 @@ pub(crate) struct Origin<'a> {
     pub(crate) exports: &'a ExportIndex,
     pub(crate) memory: &'a ProcessMemory<'a>,
     pub(crate) disk: OnceCell<Option<Vec<u8>>>,
+    pub(crate) start_at_entry: Option<&'a StartAtEntry>,
+    pub(crate) at_entry: OnceCell<Option<AppResult<ImageAtEntry>>>,
 }
 
 pub(crate) fn file_base(file: &[u8], model: &PeModel) -> Option<usize> {
@@ -59,6 +62,11 @@ impl Origin<'_> {
             Some(bytes)
         };
         self.disk.get_or_init(read).as_deref()
+    }
+
+    pub(crate) fn image_at_entry(&self) -> Option<&AppResult<ImageAtEntry>> {
+        let start = || Some((self.start_at_entry?)(self.file?));
+        self.at_entry.get_or_init(start).as_ref()
     }
 
     pub(crate) fn linked_base(&self) -> Option<usize> {

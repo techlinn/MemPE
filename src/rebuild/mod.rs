@@ -124,8 +124,12 @@ pub(crate) fn rebuild(
         regions: captured.regions,
         page_flags: captured.page_flags,
     };
-    let Resolution { source, fallback } =
-        resolve_source_bytes(captured.memory, evidence, captured.base, disk, process)?;
+    let Resolution {
+        source,
+        fallback,
+        started_entry,
+    } = resolve_source_bytes(captured.memory, evidence, captured.base, disk, process)?;
+    let entry_point = entry_point.or(started_entry);
     let build = |source| rebuild_with_fresh(source, captured, process.exports, entry_point);
 
     build(source).or_else(|error| {
@@ -204,9 +208,12 @@ fn choose_entry_point(
     let packer_entry = packer
         .as_ref()
         .and_then(|packer| packer.report.entry_state());
+    let entry_ran_in_packer = packer
+        .as_ref()
+        .is_some_and(|packer| packer.report.mentions(Part::EntryCode)); // virtualized: no native stop is the entry
     let entry_point = entry_point
         .filter(|entry| match packer_entry {
-            Some(State::Restored) => !entry.is_observed(),
+            Some(state) if state == State::Restored || entry_ran_in_packer => !entry.is_observed(),
             Some(_) => !entry.is_handed_over(),
             None => true,
         })

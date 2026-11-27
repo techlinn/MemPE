@@ -212,10 +212,7 @@ pub(super) fn directory_ranges(model: &PeModel, memory: &[u8]) -> Vec<Range<usiz
     (0..model.directory_count)
         .filter(|index| *index != SECURITY_DIRECTORY) // a file offset, not an rva
         .filter_map(|index| model.directory(memory, index))
-        .map(|directory| {
-            let start = directory.rva().as_usize();
-            start..start.saturating_add(directory.size() as usize)
-        })
+        .map(|directory| directory.range())
         .collect()
 }
 

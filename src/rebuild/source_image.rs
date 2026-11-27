@@ -2,9 +2,9 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::ops::Range;
 
-use super::RegionProtection;
 use super::layout::sections_by_rva;
 use super::{DiskImage, IMAGE_SCN_CNT_CODE, PAGE_SIZE, SECTION_HEADER_SIZE, align_up};
+use super::{EntryPointRva, RegionProtection};
 use crate::packers::unpack;
 use crate::pe::DOS_LFANEW_OFFSET;
 use crate::pe::DOS_MAGIC;
@@ -38,6 +38,7 @@ pub(super) struct Protections<'a> {
 pub(super) struct Resolution<'a> {
     pub(super) source: Source<'a>,
     pub(super) fallback: Option<Fallback<'a>>,
+    pub(super) started_entry: Option<EntryPointRva>, // where a copy the packer started stopped
 }
 
 pub(super) struct Fallback<'a> {
@@ -76,9 +77,19 @@ pub(super) fn resolve_source_bytes<'a>(
         exports: process.exports,
         memory: process.memory,
         disk: OnceCell::new(),
+        start_at_entry: process.start_at_entry,
+        at_entry: OnceCell::new(),
     };
 
-    match unpack(&image, &origin) {
+    let unpacked = unpack(&image, &origin);
+    let started_entry = origin
+        .at_entry
+        .get()
+        .and_then(Option::as_ref)
+        .and_then(|start| start.as_ref().ok())
+        .map(|start| start.entry);
+
+    match unpacked {
         Some(Unpacked {
             image: Some(rebuilt),
             findings,
@@ -97,6 +108,7 @@ pub(super) fn resolve_source_bytes<'a>(
             Ok(Resolution {
                 source,
                 fallback: Some(fallback),
+                started_entry,
             })
         }
         detected => Ok(Resolution {
@@ -106,6 +118,7 @@ pub(super) fn resolve_source_bytes<'a>(
                 detected.map(|unpacked| unpacked.findings),
             )?,
             fallback: None,
+            started_entry,
         }),
     }
 }

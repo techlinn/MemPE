@@ -16,8 +16,8 @@ pub(crate) use debug_directory::{
 };
 pub(crate) use exception_directory::{keep_unwind_within, restore_exception_directory};
 pub(crate) use exports::{
-    export_forwarders, exports_intact, linker_export_layout, linker_export_start,
-    moved_export_directory,
+    export_forwarders, exports_intact, linked_export_directory, linker_export_layout,
+    linker_export_start, moved_export_directory, restore_linked_exports,
 };
 pub(crate) use icons::repair_icon_groups;
 pub(crate) use imports::{

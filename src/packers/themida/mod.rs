@@ -13,17 +13,17 @@ use std::ops::Range;
 use crate::packers::{NAMED_BY_CONTENTS, Packer, sections_before};
 use crate::pe::bytes::read_u32;
 use crate::pe::{
-    EXCEPTION_DIRECTORY, FUNCTION_END_OFFSET, IMPORT_DIRECTORY, PeImage, PeKind, PeModel,
-    RUNTIME_FUNCTION_SIZE, SectionModel, UNWIND_INFO_OFFSET,
+    EXCEPTION_DIRECTORY, EXPORT_DIRECTORY, FUNCTION_END_OFFSET, IMPORT_DIRECTORY, PeImage, PeKind,
+    PeModel, RUNTIME_FUNCTION_SIZE, SectionModel, UNWIND_INFO_OFFSET,
 };
 use crate::unpack::tables::{
-    pogo_parts, pogo_sections, pogo_tls_directory, recover_directories,
-    restore_exception_directory, restore_relocation_directory, restore_tls,
+    linked_export_directory, pogo_parts, pogo_sections, pogo_tls_directory, recover_directories,
+    restore_exception_directory, restore_linked_exports, restore_relocation_directory, restore_tls,
 };
 use crate::unpack::x86::branches::{Branch, JUMP_REL32, direct_branches, rel32_target};
 use crate::unpack::x86::opcodes::{INT3, NOP, RET};
 use crate::unpack::x86::{StubRunner, WrapperLeadsTo};
-use crate::unpack::{Origin, PackerId, PackerReport, Part, Unpacked};
+use crate::unpack::{Origin, PackerId, PackerReport, Part, Unpacked, from_copy_at_entry};
 
 const WINLICENSE_SECTION: &[u8] = b".winlice"; // default name is all that marks winlicense
 const SECTION_NAMES: [&[u8]; 3] = [b".themida", WINLICENSE_SECTION, b".boot"]; // defaults a project can rename
@@ -43,10 +43,7 @@ impl Functions {
             PeKind::Pe32 => None,
         };
         let table = directory
-            .and_then(|directory| {
-                let start = directory.rva().as_usize();
-                image.get(start..start.checked_add(directory.size() as usize)?)
-            })
+            .and_then(|directory| image.get(directory.range()))
             .unwrap_or_default();
 
         let mut entries: Vec<(Range<usize>, bool)> = table
@@ -112,6 +109,7 @@ pub(super) fn jumps_into(bytes: &[u8], at: usize, range: &Range<usize>) -> bool 
 
 struct Layout {
     original_end: usize,
+    linked_exports: Option<Range<usize>>, // the linker's export directory, left behind by its copy
     engine: Range<usize>,
     variables: Range<usize>,
     boot: usize,
@@ -237,6 +235,14 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         &mut report,
     );
 
+    let exports = restore_linked_exports(
+        &mut restored,
+        model,
+        layout.original_end,
+        layout.linked_exports.clone(),
+    );
+    report.record(Part::Exports, exports);
+
     let exceptions = restore_exception_directory(&mut restored, model, layout.original_end);
     report.record(Part::Exceptions, exceptions);
 
@@ -269,7 +275,14 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     demutation::apply(&mut restored, &packed, &unmutated, &mut report);
     sdk_macros::clean(&mut restored, &packed, &unmutated, &mut report);
 
-    Unpacked::restored(restored, report, Some(iat), None).ok()
+    let fresh = from_copy_at_entry(
+        image.bytes(),
+        &restored,
+        origin,
+        layout.original_end,
+        &mut report,
+    );
+    Unpacked::restored(restored, report, Some(iat), fresh).ok()
 }
 
 fn layout(bytes: &[u8], model: &PeModel) -> Option<Layout> {
@@ -283,18 +296,31 @@ fn layout(bytes: &[u8], model: &PeModel) -> Option<Layout> {
     let engine_like =
         |section: &SectionModel| section.is_executable() && section.span() >= MIN_ENGINE_SECTION;
 
+    let section_of = |rva: usize| {
+        sections
+            .iter()
+            .map(|section| section.range())
+            .find(|range| range.contains(&rva))
+    };
     let own_imports = model
         .directory(bytes, IMPORT_DIRECTORY)
-        .and_then(|directory| {
-            sections
-                .iter()
-                .map(|section| section.range())
-                .find(|range| range.contains(&directory.rva().as_usize()))
-        })
+        .and_then(|directory| section_of(directory.rva().as_usize()))
         .map(|range| range.start);
+    let program = sections.first()?.range().start;
+    let linked_exports = model
+        .directory(bytes, EXPORT_DIRECTORY)
+        .and_then(|directory| {
+            let section = section_of(directory.rva().as_usize())?;
+            let linked = linked_export_directory(bytes, directory.range(), program..section.start)?;
+            Some((section.start, linked))
+        });
+    let own_tables = own_imports
+        .into_iter()
+        .chain(linked_exports.as_ref().map(|(copy, _)| *copy))
+        .min();
 
     let behind_tables =
-        |section: &SectionModel| own_imports.is_none_or(|tables| section.range().start >= tables);
+        |section: &SectionModel| own_tables.is_none_or(|tables| section.range().start >= tables);
     let first = sections
         .get(..=boot)?
         .iter()
@@ -309,10 +335,11 @@ fn layout(bytes: &[u8], model: &PeModel) -> Option<Layout> {
     }
 
     let engine = sections.get(first)?.range().start..sections.get(boot)?.range().end;
-    let own_imports = own_imports.unwrap_or(engine.start);
+    let own_tables = own_tables.unwrap_or(engine.start);
 
     Some(Layout {
-        original_end: own_imports.min(engine.start),
+        original_end: own_tables.min(engine.start),
+        linked_exports: linked_exports.map(|(_, linked)| linked),
         variables: sections.get(first)?.range(),
         engine,
         boot: entry,

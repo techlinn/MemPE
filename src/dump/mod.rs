@@ -22,7 +22,7 @@ use crate::pe::{self, ExportIndex, ExportStats, Process, ProcessMemory};
 use crate::process::TargetProcess;
 use crate::rebuild::EntryPointRva;
 use crate::rebuild::{self, DiskImage, RebuiltFile};
-use crate::unpack::PackerId;
+use crate::unpack::{PackerId, StartAtEntry};
 use crate::{AppError, AppResult};
 
 pub(crate) struct BuildFailure {
@@ -113,6 +113,7 @@ pub(crate) fn build<'a>(
     entry_point: Option<EntryPointRva>,
     only: Option<&ImageSelector>,
     output: &'a mut OutputFolder,
+    start_at_entry: Option<&StartAtEntry>,
 ) -> BuiltDump<'a> {
     let counts = CaptureCounts {
         executable_non_image_allocations: capture.executable_non_image_allocations,
@@ -162,6 +163,7 @@ pub(crate) fn build<'a>(
     let process = Process {
         exports: &exports,
         memory: &memory,
+        start_at_entry,
     };
 
     let mut report = empty_report(target, &images, exports.stats(), counts, output);
@@ -218,6 +220,12 @@ fn build_selected(
         main_selected |= image.is_main;
         push_embedded(target, image, report);
 
+        let process = Process {
+            start_at_entry: process
+                .start_at_entry
+                .filter(|_| image.is_main || only.is_some()), // each start can take the whole launch timeout
+            ..process
+        };
         build_image(target, image, process, entry_point, report);
     }
 

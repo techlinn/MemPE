@@ -118,6 +118,11 @@ impl DataDirectory {
     pub(crate) fn size(self) -> u32 {
         self.size
     }
+
+    pub(crate) fn range(self) -> Range<usize> {
+        let start = self.rva.as_usize();
+        start..start.saturating_add(self.size as usize)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -284,8 +289,8 @@ impl PeModel {
             .filter(|index| Some(*index) != stale)
             .filter_map(|index| self.directory(bytes, index))
             .any(|directory| {
-                let start = directory.rva().as_usize();
-                start < slot.end && slot.start < start.saturating_add(directory.size() as usize)
+                let range = directory.range();
+                range.start < slot.end && slot.start < range.end
             });
         let entry = read_u32(bytes, self.entry_point_offset).map_or(0, |entry| entry as usize);
 

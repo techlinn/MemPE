@@ -1214,14 +1214,13 @@ fn restore_exports(restored: &mut [u8], model: &PeModel, end: usize) -> Restorat
         return Restoration::Absent;
     };
 
-    let (copy, size) = (directory.rva().as_usize(), directory.size() as usize);
+    let range = directory.range();
+    let copy = range.start;
     if copy < end {
         return Restoration::Absent;
     }
 
-    let forwarders = export_forwarders(restored, copy, |rva| {
-        (copy..copy.saturating_add(size)).contains(&rva)
-    });
+    let forwarders = export_forwarders(restored, copy, |rva| range.contains(&rva));
 
     let rebuilt = linker_export_start(restored, copy).and_then(|start| {
         let (_, block) = linker_export_layout(restored, copy, &forwarders, Some(start))?;

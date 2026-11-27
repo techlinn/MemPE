@@ -26,6 +26,7 @@ use crate::unpack::x86::branches::{
 use crate::unpack::x86::compiler_entry::{compiler_entry, msvc_startup_slots};
 use crate::unpack::{
     Origin, PackerFindings, PackerId, PackerImports, PackerReport, Part, Unpacked, counted,
+    from_copy_at_entry,
 };
 
 const NAME: PackerId = PackerId::VmProtect;
@@ -146,6 +147,13 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         );
     }
 
+    let fresh = from_copy_at_entry(
+        image.bytes(),
+        &restored,
+        origin,
+        layout.payload(),
+        &mut report,
+    ); // packed sections exist only after vmp's loader ran
     Some(Unpacked {
         image: Some(restored),
         findings: PackerFindings {
@@ -156,7 +164,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
                 false => vec![layout.block.clone()],
             },
         },
-        fresh: None,
+        fresh,
     })
 }
 

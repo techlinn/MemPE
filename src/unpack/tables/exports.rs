@@ -1,9 +1,12 @@
-use super::read_c_string;
+use std::ops::Range;
+
+use super::lost_directories::FOUND_BY_SEARCH;
+use super::{Restoration, SCAN_STEP, read_c_string, unique};
 use crate::pe::bytes::{read_u16, read_u32, write_u32};
 use crate::pe::{
-    EXPORT_DIRECTORY_SIZE, EXPORT_ENTRY_SIZE, EXPORT_FUNCTION_COUNT_OFFSET,
+    EXPORT_DIRECTORY, EXPORT_DIRECTORY_SIZE, EXPORT_ENTRY_SIZE, EXPORT_FUNCTION_COUNT_OFFSET,
     EXPORT_FUNCTIONS_OFFSET, EXPORT_NAME_COUNT_OFFSET, EXPORT_NAME_OFFSET, EXPORT_NAMES_OFFSET,
-    EXPORT_ORDINAL_SIZE, EXPORT_ORDINALS_OFFSET, MAX_EXPORTS,
+    EXPORT_ORDINAL_BASE_OFFSET, EXPORT_ORDINAL_SIZE, EXPORT_ORDINALS_OFFSET, MAX_EXPORTS, PeModel,
 };
 
 pub(super) const EXPORT_RVA_OFFSETS: [usize; 4] = [
@@ -13,6 +16,8 @@ pub(super) const EXPORT_RVA_OFFSETS: [usize; 4] = [
     EXPORT_ORDINALS_OFFSET,
 ];
 const MIN_AGREEING_FORWARDERS: usize = 2; // one always agrees with itself
+const EXPORT_FLAGS_END: usize = EXPORT_NAME_OFFSET; // characteristics, time stamp, version
+const EXPORT_BASE_AND_COUNTS: Range<usize> = EXPORT_ORDINAL_BASE_OFFSET..EXPORT_FUNCTIONS_OFFSET;
 
 pub(crate) fn exports_intact(bytes: &[u8], start: usize) -> bool {
     let read = |offset: usize| read_u32(bytes, start.saturating_add(offset)).ok();
@@ -43,6 +48,136 @@ fn export_functions(bytes: &[u8], start: usize) -> Option<Vec<usize>> {
         .collect()
 }
 
+fn export_module(bytes: &[u8], start: usize) -> Option<String> {
+    let name = read_u32(bytes, start.checked_add(EXPORT_NAME_OFFSET)?).ok()? as usize;
+    Some(read_c_string(bytes, name)?.0)
+}
+
+fn named_exports(bytes: &[u8], start: usize) -> Option<Vec<(String, u16)>> {
+    let field = |offset: usize| Some(read_u32(bytes, start.checked_add(offset)?).ok()? as usize);
+    let count = field(EXPORT_NAME_COUNT_OFFSET)?.min(MAX_EXPORTS);
+    let (names, ordinals) = (field(EXPORT_NAMES_OFFSET)?, field(EXPORT_ORDINALS_OFFSET)?);
+
+    (0..count)
+        .map(|index| {
+            let name = names.checked_add(index.checked_mul(EXPORT_ENTRY_SIZE)?)?;
+            let name = read_u32(bytes, name).ok()? as usize;
+            let ordinal = ordinals.checked_add(index.checked_mul(EXPORT_ORDINAL_SIZE)?)?;
+            Some((
+                read_c_string(bytes, name)?.0,
+                read_u16(bytes, ordinal).ok()?,
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn restore_linked_exports(
+    restored: &mut [u8],
+    model: &PeModel,
+    end: usize,
+    linked: Option<Range<usize>>,
+) -> Restoration {
+    let copied = model
+        .directory(restored, EXPORT_DIRECTORY)
+        .is_some_and(|copy| copy.rva().as_usize() >= end);
+    if !copied {
+        return Restoration::Absent;
+    }
+
+    linked
+        .and_then(|linked| {
+            model.set_directory(restored, EXPORT_DIRECTORY, linked.start, linked.len())
+        })
+        .map_or(Restoration::Failed, |()| {
+            Restoration::Inferred(FOUND_BY_SEARCH)
+        })
+}
+
+// the linker's export directory a packer left in place after copying the table into its own section
+pub(crate) fn linked_export_directory(
+    bytes: &[u8],
+    copy: Range<usize>,
+    within: Range<usize>,
+) -> Option<Range<usize>> {
+    let header = bytes.get(copy.start..copy.start.checked_add(EXPORT_DIRECTORY_SIZE)?)?;
+    let (copied_module, copied_functions, copied_names) = (
+        export_module(bytes, copy.start)?,
+        export_functions(bytes, copy.start)?,
+        named_exports(bytes, copy.start)?,
+    );
+
+    let text = |at: usize| read_c_string(bytes, at).map(|(text, _)| text);
+    let same_fields = |at: usize| {
+        let fields = |range: Range<usize>| bytes.get(at + range.start..at + range.end);
+        fields(0..EXPORT_FLAGS_END) == header.get(..EXPORT_FLAGS_END)
+            && fields(EXPORT_BASE_AND_COUNTS) == header.get(EXPORT_BASE_AND_COUNTS)
+    };
+    let same_table = |at: usize| {
+        let functions_agree = export_functions(bytes, at)?
+            .iter()
+            .zip(&copied_functions)
+            .all(|(found, copied)| match copy.contains(copied) {
+                true => text(*found).is_some_and(|found| text(*copied) == Some(found)),
+                false => found == copied,
+            }); // a function inside the copy is a forwarder: compare its text
+
+        (functions_agree
+            && export_module(bytes, at)? == copied_module
+            && named_exports(bytes, at)? == copied_names)
+            .then_some(at)
+    };
+
+    let start = unique(
+        (within.start..within.end.min(copy.start))
+            .step_by(SCAN_STEP)
+            .filter(|at| same_fields(*at))
+            .filter_map(same_table),
+    )?;
+    let functions = export_functions(bytes, start)?;
+    let forwarders: Vec<usize> = functions
+        .iter()
+        .zip(&copied_functions)
+        .filter_map(|(found, copied)| copy.contains(copied).then_some(*found))
+        .collect();
+    let linked = start..export_extent(bytes, start, &forwarders)?;
+
+    // the loader takes any function inside the directory for a forwarder
+    let read_alike = functions
+        .iter()
+        .zip(&copied_functions)
+        .all(|(found, copied)| copy.contains(copied) == linked.contains(found));
+    read_alike.then_some(linked)
+}
+
+// where the linker's export block ends: past its tables and every string they name
+fn export_extent(bytes: &[u8], start: usize, forwarders: &[usize]) -> Option<usize> {
+    let field = |offset: usize| Some(read_u32(bytes, start.checked_add(offset)?).ok()? as usize);
+    let string_end = |at: usize| Some(read_c_string(bytes, at)?.1);
+    let names = field(EXPORT_NAME_COUNT_OFFSET)?.min(MAX_EXPORTS);
+
+    let mut ends = vec![
+        start.checked_add(EXPORT_DIRECTORY_SIZE)?,
+        field(EXPORT_FUNCTIONS_OFFSET)?.checked_add(
+            field(EXPORT_FUNCTION_COUNT_OFFSET)?
+                .min(MAX_EXPORTS)
+                .checked_mul(EXPORT_ENTRY_SIZE)?,
+        )?,
+        field(EXPORT_NAMES_OFFSET)?.checked_add(names.checked_mul(EXPORT_ENTRY_SIZE)?)?,
+        field(EXPORT_ORDINALS_OFFSET)?.checked_add(names.checked_mul(EXPORT_ORDINAL_SIZE)?)?,
+        string_end(field(EXPORT_NAME_OFFSET)?)?,
+    ];
+    for index in 0..names {
+        let name =
+            field(EXPORT_NAMES_OFFSET)?.checked_add(index.checked_mul(EXPORT_ENTRY_SIZE)?)?;
+        ends.push(string_end(read_u32(bytes, name).ok()? as usize)?);
+    }
+    for forwarder in forwarders {
+        ends.push(string_end(*forwarder)?);
+    }
+
+    ends.into_iter().max()
+}
+
 pub(crate) fn export_forwarders(
     bytes: &[u8],
     directory: usize,
@@ -62,23 +197,19 @@ pub(crate) fn linker_export_layout(
     forwarders: &[(usize, String)],
     known_start: Option<usize>,
 ) -> Option<(usize, Vec<u8>)> {
-    let field = |offset: usize| Some(read_u32(bytes, copy.checked_add(offset)?).ok()? as usize);
     let functions = export_functions(bytes, copy)?;
-    let name_count = field(EXPORT_NAME_COUNT_OFFSET)?.min(MAX_EXPORTS);
-    let (names, ordinals) = (field(EXPORT_NAMES_OFFSET)?, field(EXPORT_ORDINALS_OFFSET)?);
-    let module = read_c_string(bytes, field(EXPORT_NAME_OFFSET)?)?.0;
+    let module = export_module(bytes, copy)?;
 
-    let mut exported = Vec::with_capacity(name_count); // name, its function index, its forwarder
-    for index in 0..name_count {
-        let name = names.checked_add(index.checked_mul(EXPORT_ENTRY_SIZE)?)?;
-        let name = read_u32(bytes, name).ok()? as usize;
-        let ordinal = ordinals.checked_add(index.checked_mul(EXPORT_ORDINAL_SIZE)?)?;
-        let function = read_u16(bytes, ordinal).ok()?;
-        let forwarder = functions
-            .get(usize::from(function))
-            .and_then(|rva| forwarders.iter().find(|(at, _)| at == rva));
-        exported.push((read_c_string(bytes, name)?.0, function, forwarder));
-    }
+    let exported: Vec<_> = named_exports(bytes, copy)? // name, its function index, its forwarder
+        .into_iter()
+        .map(|(name, function)| {
+            let forwarder = functions
+                .get(usize::from(function))
+                .and_then(|rva| forwarders.iter().find(|(at, _)| at == rva));
+            (name, function, forwarder)
+        })
+        .collect();
+    let name_count = exported.len();
 
     let placed = exported
         .iter()

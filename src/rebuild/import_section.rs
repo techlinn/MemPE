@@ -176,11 +176,11 @@ fn bound_table_in_slack(
         return Ok(None);
     };
 
-    let start = directory.rva().as_usize();
-    let end = start.saturating_add(directory.size() as usize);
-    let in_slack = start >= table_end && end <= header_limit && end <= output.len();
+    let range = directory.range();
+    let in_slack =
+        range.start >= table_end && range.end <= header_limit && range.end <= output.len();
 
-    Ok(in_slack.then_some(start..end))
+    Ok(in_slack.then_some(range))
 }
 
 fn clear_bound_imports(
