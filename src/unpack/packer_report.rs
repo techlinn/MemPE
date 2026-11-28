@@ -13,6 +13,7 @@ pub(crate) enum PackerId {
     Themida,
     WinLicense,
     VmProtect,
+    CodeVirtualizer,
 }
 
 impl Display for PackerId {
@@ -27,6 +28,7 @@ impl Display for PackerId {
             Self::Themida => "Themida",
             Self::WinLicense => "WinLicense",
             Self::VmProtect => "VMProtect",
+            Self::CodeVirtualizer => "Code Virtualizer",
         })
     }
 }

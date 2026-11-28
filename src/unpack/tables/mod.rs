@@ -14,7 +14,10 @@ mod tls;
 pub(crate) use debug_directory::{
     DEBUG_TYPE_CODEVIEW, codeview_entry, debug_entries, debug_timestamp, find_codeview_record,
 };
-pub(crate) use exception_directory::{keep_unwind_within, restore_exception_directory};
+pub(crate) use exception_directory::{
+    keep_unwind_within, point_at_kept_exception_table, restore_exception_directory,
+    restore_kept_exception_table,
+};
 pub(crate) use exports::{
     export_forwarders, exports_intact, linked_export_directory, linker_export_layout,
     linker_export_start, moved_export_directory, restore_linked_exports,

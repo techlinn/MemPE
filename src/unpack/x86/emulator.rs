@@ -501,7 +501,7 @@ impl<'a> Cpu<'a> {
         cpu
     }
 
-    fn new_exec(image: &'a [u8], image_base: u64, bits: u32) -> Option<Self> {
+    pub(super) fn new_exec(image: &'a [u8], image_base: u64, bits: u32) -> Option<Self> {
         let in_image = |range: &Range<u64>| overlaps(range, image_base, image.len() as u64);
         let (stack, teb) = exec_bases(bits, in_image)?;
 

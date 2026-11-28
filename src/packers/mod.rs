@@ -1,4 +1,5 @@
 mod aspack;
+mod code_virtualizer;
 mod fsg;
 mod merged_sections;
 mod mew;
@@ -62,9 +63,20 @@ pub(crate) trait Packer: Sync {
     fn import_fixer_exit(&self, _code: &[u8]) -> Option<usize> {
         None
     }
+
+    /// True when this protector recognises the image and leaves it unpacked, so the file's own entry point is
+    /// the program's.
+    fn leaves_unpacked(&self, _image: &PeImage<'_>) -> bool {
+        false
+    }
+
+    /// False for a protection that only virtualizes code and leaves the rest of the file as it was.
+    fn packs(&self) -> bool {
+        true
+    }
 }
 
-const PACKERS: [&dyn Packer; 8] = [
+const PACKERS: [&dyn Packer; 9] = [
     &upx::Upx,
     &aspack::Aspack,
     &mpress::Mpress,
@@ -73,6 +85,7 @@ const PACKERS: [&dyn Packer; 8] = [
     &mew::Mew,
     &themida::Themida,
     &vmprotect::Vmprotect,
+    &code_virtualizer::CodeVirtualizer, // packs nothing: after every packer that does
 ]; // exact signatures first, wrappers last
 
 pub(crate) fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
@@ -105,6 +118,9 @@ fn first_unpacked(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> 
     let mut detected = None;
 
     for packer in PACKERS {
+        if detected.is_some() && !packer.packs() {
+            break; // a protection that packs nothing never outranks a packer that recognised the file
+        }
         match packer.unpack(image, origin) {
             Some(unpacked) if unpacked.image.is_some() => return Some(unpacked),
             Some(unpacked) => {
@@ -121,6 +137,7 @@ fn first_unpacked(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> 
 pub(crate) enum LayoutBasis {
     KnownPacker,
     StubSection,
+    NotPacked, // a protector that packs nothing: the file's entry point is the program's
     NoPacker,
 }
 
@@ -217,7 +234,15 @@ fn program_code(
         }
         None => {
             let code = parts.into_iter().map(|part| part.range).collect();
-            (code, LayoutBasis::NoPacker)
+            let unpacked = PACKERS.iter().any(|packer| packer.leaves_unpacked(image));
+            (
+                code,
+                if unpacked {
+                    LayoutBasis::NotPacked
+                } else {
+                    LayoutBasis::NoPacker
+                },
+            )
         }
     }
 }
@@ -230,7 +255,7 @@ struct SectionPart {
 }
 
 // where the entry goes by unconditional direct jumps before any other instruction runs
-fn entry_jumps(bytes: &[u8], entry: usize) -> Vec<usize> {
+pub(super) fn entry_jumps(bytes: &[u8], entry: usize) -> Vec<usize> {
     let mut hops = Vec::new();
     let mut at = entry;
     while hops.len() < MAX_ENTRY_HOPS {

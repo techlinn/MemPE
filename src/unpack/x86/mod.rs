@@ -2,6 +2,7 @@ mod block_effects;
 pub(crate) mod branches;
 mod byte_patterns;
 pub(crate) mod compiler_entry;
+mod context_save;
 mod emulator;
 mod execute;
 pub(crate) mod opcodes;
@@ -13,6 +14,7 @@ mod x87;
 
 pub(crate) use block_effects::{FlagsAfter, Outcomes, Probe, Trial};
 pub(crate) use byte_patterns::{find_pattern, find_patterns, hex, pattern_at};
+pub(crate) use context_save::saves_context;
 pub(crate) use emulator::{
     Agreement, Failure, Flow, RSP, SEEDS, StubExit, gpr_count, mask, resolve, same_behaviour,
     stub_exit,

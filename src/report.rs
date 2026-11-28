@@ -21,6 +21,13 @@ pub(crate) fn render_launch(console: &Console, path: &Path, session: &Session) {
                 session.stop.rva
             ),
         ),
+        Reached::EntryPoint if session.basis == LayoutBasis::NotPacked => console.field(
+            "Stopped",
+            format_args!(
+                "at the entry point, 0x{:08X}; the file's protection packs nothing, so it is the program's own",
+                session.stop.rva
+            ),
+        ),
         Reached::EntryPoint => console.field(
             "Stopped",
             format_args!("at the original entry point, 0x{:08X}", session.stop.rva),
