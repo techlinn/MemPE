@@ -86,11 +86,10 @@ enum Operand {
     None,
     Register,
     Memory,
-    Immediate(Option<i64>), // the small values compilers pick between: 0 and 1 and -1
+    Immediate(Option<i64>), // compilers pick 0, 1, -1
     Other,
 }
 
-// how often the compiler that built this program wrote each instruction form
 pub(super) struct Habits(HashMap<(Mnemonic, Operand, Operand), usize>);
 
 impl Habits {

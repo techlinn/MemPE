@@ -88,7 +88,6 @@ fn listed_functions(
     None
 }
 
-// terminated: the slot after a module's last must still be its zero end
 pub(crate) fn iat_filled(
     restored: &[u8],
     modules: &[ModuleImports],
@@ -139,7 +138,7 @@ pub(crate) fn iat_span(
     (first < end).then(|| (first, end - first))
 }
 
-// the lowest slot the import descriptors fill: msvc and its kin open .rdata with it
+// msvc opens .rdata with the iat
 pub(crate) fn iat_start(image: &[u8], descriptors: usize) -> Option<usize> {
     (0..MAX_IMPORT_DESCRIPTORS)
         .map(|index| descriptors + index * IMPORT_DESCRIPTOR_SIZE)

@@ -93,7 +93,6 @@ pub(crate) fn restore_linked_exports(
         })
 }
 
-// the linker's export directory a packer left in place after copying the table into its own section
 pub(crate) fn linked_export_directory(
     bytes: &[u8],
     copy: Range<usize>,
@@ -119,7 +118,7 @@ pub(crate) fn linked_export_directory(
             .all(|(found, copied)| match copy.contains(copied) {
                 true => text(*found).is_some_and(|found| text(*copied) == Some(found)),
                 false => found == copied,
-            }); // a function inside the copy is a forwarder: compare its text
+            });
 
         (functions_agree
             && export_module(bytes, at)? == copied_module
@@ -141,7 +140,7 @@ pub(crate) fn linked_export_directory(
         .collect();
     let linked = start..export_extent(bytes, start, &forwarders)?;
 
-    // the loader takes any function inside the directory for a forwarder
+    // the loader reads these as forwarders
     let read_alike = functions
         .iter()
         .zip(&copied_functions)
@@ -149,7 +148,6 @@ pub(crate) fn linked_export_directory(
     read_alike.then_some(linked)
 }
 
-// where the linker's export block ends: past its tables and every string they name
 fn export_extent(bytes: &[u8], start: usize, forwarders: &[usize]) -> Option<usize> {
     let field = |offset: usize| Some(read_u32(bytes, start.checked_add(offset)?).ok()? as usize);
     let string_end = |at: usize| Some(read_c_string(bytes, at)?.1);

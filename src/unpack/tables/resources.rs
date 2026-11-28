@@ -22,7 +22,7 @@ const BORLAND_LEAF_ALIGNMENT: usize = 4;
 const VISUAL_BASIC_FIRST_LEAF_ALIGNMENT: usize = 16;
 const VISUAL_BASIC_RUNTIMES: [&str; 2] = ["msvbvm60.dll", "msvbvm50.dll"];
 const BORLAND_RESOURCE: &[u8] = b"D\0V\0C\0L\0A\0L\0"; // in every delphi and c++builder program
-const UNKNOWN_COMPILER_LAYOUT: &str = "laid out the way msvc does, compiler not identified";
+const UNKNOWN_COMPILER_LAYOUT: &str = "msvc_layout_assumed";
 
 pub(crate) struct ResourceTree {
     pub(crate) structure_length: usize,

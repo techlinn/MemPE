@@ -157,7 +157,6 @@ fn entry_reason(process: HANDLE, image: &Image, frame: &StopFrame) -> Option<Opt
     Some((module == image.span.start && reason <= MAX_TLS_REASON).then_some(reason))
 }
 
-// a stack value counts as a return address only when a call sits right before it
 pub(super) fn returns_into_call(process: HANDLE, kind: PeKind, caller: usize) -> bool {
     let mut before = [0u8; LONGEST_CALL];
     if caller < LONGEST_CALL || !read(process, caller - LONGEST_CALL, &mut before) {

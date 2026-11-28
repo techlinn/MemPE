@@ -41,10 +41,7 @@ impl Imports {
         report: &mut PackerReport,
     ) -> Option<PackerImports> {
         let Some(range) = &self.range else {
-            report.failed_with(
-                Part::Imports,
-                "no table slot traced to an api: themida had not started the program, or wraps imports in a way that is not traced",
-            );
+            report.failed_with(Part::Imports, "no_slot_traced");
             self.describe_limits(report);
             return Some(PackerImports::Unknown);
         };
@@ -69,38 +66,28 @@ impl Imports {
         let traced = self.traced + self.through_vm;
         match (traced, failed) {
             (_, 0) => report.restored(Part::Imports),
-            (0, _) => report.partly_failed(Part::Imports, "no wrapper traced to an api"),
+            (0, _) => report.partly_failed(Part::Imports, "no_wrapper_traced"),
             _ => {
-                report.restored_with(Part::Imports, "those that traced");
-                report.partly_failed(Part::Imports, "their wrappers did not trace to an api");
+                report.restored_with(Part::Imports, "traced_only");
+                report.partly_failed(Part::Imports, "wrappers_untraced");
             }
         }
 
         if traced + failed > 0 {
-            report.notes.push(format!(
-                "{traced} wrapped imports traced to their apis, {failed} did not and still point into themida's sections"
-            ));
+            report.fact("wrapped_traced", traced);
+            report.fact("wrapped_untraced", failed);
         }
 
         if self.through_vm > 0 {
-            report.notes.push(format!(
-                "{} of the traced imports were followed through themida's virtual machine to the api it jumps to on the caller's frame",
-                self.through_vm
-            ));
+            report.fact("wrapped_traced_via_vm", self.through_vm);
         }
 
         if self.virtualized > 0 {
-            report.notes.push(format!(
-                "{} of the untraced import slots lead into themida's virtual machine, which hides the api behind them",
-                self.virtualized
-            ));
+            report.fact("wrapped_virtualized", self.virtualized);
         }
 
         if self.other_tables > 0 {
-            report.notes.push(format!(
-                "{} more wrapped import table(s) were unwrapped too; only the largest is declared as the import address table, the rest are named from the calls that use them",
-                self.other_tables
-            ));
+            report.fact("wrapped_tables_undeclared", self.other_tables);
         }
 
         self.describe_limits(report);
@@ -108,16 +95,11 @@ impl Imports {
 
     fn describe_limits(&self, report: &mut PackerReport) {
         if self.lone_slots > 0 {
-            report.notes.push(format!(
-                "{} wrapped import slot(s) with no neighbour were not taken as an import table",
-                self.lone_slots
-            ));
+            report.fact("wrapped_lone_slots", self.lone_slots);
         }
 
         if self.gave_up {
-            report.notes.push(format!(
-                "import tracing stopped after {MAX_FAILED_TRACES} wrappers that did not trace: later wrappers count as untraced, and a table none of whose earlier slots traced was not found"
-            ));
+            report.fact("trace_stopped_after", MAX_FAILED_TRACES);
         }
     }
 }

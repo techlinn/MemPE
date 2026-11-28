@@ -21,10 +21,9 @@ use crate::unpack::x86::branches::rel32_target;
 use crate::unpack::x86::opcodes::{JUMP_REL8, JUMP_REL32};
 use crate::unpack::{Origin, Unpacked, x86};
 
-const SPLIT_BY_HEADER: &str = "from the header's code fields and table positions";
-const NAMED_BY_CONTENTS: &str = "from what each section holds";
-const UNPROVEN_FLAGS: &str =
-    "permissions not provable for every section, so those got read, write and execute";
+const SPLIT_BY_HEADER: &str = "header_code_fields";
+const NAMED_BY_CONTENTS: &str = "contents";
+const UNPROVEN_FLAGS: &str = "unproven_rwx";
 const MAX_ENTRY_HOPS: usize = 8;
 
 const LOWEST_MODULE: usize = 0x10000; // nothing maps below 64 KiB
@@ -33,44 +32,33 @@ fn resolved_import(value: usize, image: &Range<usize>) -> bool {
     value >= LOWEST_MODULE && !image.contains(&value)
 }
 
-/// One packer's module. Only `unpack` is required; the rest tell launch mode where the program's
-/// code is and how the stub behaves, and default to "nothing special".
 pub(crate) trait Packer: Sync {
-    /// Restores an image this packer packed, or returns `None` when the image is not its.
-    /// A recognised image that cannot be restored comes back with no image and a report saying why.
     fn unpack(&self, image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked>;
 
-    /// RVA ranges that will hold the program's own code, read from the image as Windows mapped it,
-    /// before the stub ran. Launch mode takes execute rights from them to stop at the entry point.
+    /// program code rvas as mapped, before the stub ran
     fn original_code(&self, _image: &PeImage<'_>, _base: usize) -> Option<Vec<Range<usize>>> {
         None
     }
 
-    /// True when the stub asks the kernel about debuggers in ways a debugger cannot hide,
-    /// so launch mode watches from an exception handler inside the process instead.
+    /// the stub asks the kernel about debuggers
     fn checks_debugger_directly(&self, _image: &PeImage<'_>) -> bool {
         false
     }
 
-    /// RVA of a stub routine that runs inside the program's code after unpacking, such as
-    /// MPRESS's import fixer. Launch mode lets it run and stops where it jumps to the program.
+    /// a stub routine in program code (mpress's import fixer)
     fn import_fixer(&self, _image: &PeImage<'_>) -> Option<usize> {
         None
     }
 
-    /// Offset, within `code` read from the import fixer's first byte, of the `jmp rel32`
-    /// that hands control to the program.
+    /// offset of the jmp rel32 to the program
     fn import_fixer_exit(&self, _code: &[u8]) -> Option<usize> {
         None
     }
 
-    /// True when this protector recognises the image and leaves it unpacked, so the file's own entry point is
-    /// the program's.
     fn leaves_unpacked(&self, _image: &PeImage<'_>) -> bool {
         false
     }
 
-    /// False for a protection that only virtualizes code and leaves the rest of the file as it was.
     fn packs(&self) -> bool {
         true
     }
@@ -85,30 +73,22 @@ const PACKERS: [&dyn Packer; 9] = [
     &mew::Mew,
     &themida::Themida,
     &vmprotect::Vmprotect,
-    &code_virtualizer::CodeVirtualizer, // packs nothing: after every packer that does
+    &code_virtualizer::CodeVirtualizer,
 ]; // exact signatures first, wrappers last
 
 pub(crate) fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     let metered = x86::metered(|| first_unpacked(image, origin));
     let mut unpacked = metered.result?;
 
-    let notes = &mut unpacked.findings.report.notes;
+    let report = &mut unpacked.findings.report;
     if metered.ran_dry {
-        notes.push(
-            "the emulator ran out of steps, so parts that needed it may be missing".to_string(),
-        );
+        report.fact("emulator_budget", "exhausted");
     }
     if metered.skipped_system_calls > 0 {
-        notes.push(format!(
-            "{} system calls in followed packer code were skipped and taken as successful",
-            metered.skipped_system_calls
-        ));
+        report.fact("syscalls_skipped", metered.skipped_system_calls);
     }
     if metered.skipped_api_calls > 0 {
-        notes.push(format!(
-            "{} API calls in followed packer code were skipped with a stand-in result",
-            metered.skipped_api_calls
-        ));
+        report.fact("api_calls_skipped", metered.skipped_api_calls);
     }
 
     Some(unpacked)
@@ -119,7 +99,7 @@ fn first_unpacked(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> 
 
     for packer in PACKERS {
         if detected.is_some() && !packer.packs() {
-            break; // a protection that packs nothing never outranks a packer that recognised the file
+            break;
         }
         match packer.unpack(image, origin) {
             Some(unpacked) if unpacked.image.is_some() => return Some(unpacked),
@@ -137,7 +117,7 @@ fn first_unpacked(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> 
 pub(crate) enum LayoutBasis {
     KnownPacker,
     StubSection,
-    NotPacked, // a protector that packs nothing: the file's entry point is the program's
+    NotPacked,
     NoPacker,
 }
 
@@ -254,7 +234,6 @@ struct SectionPart {
     on_disk: bool,
 }
 
-// where the entry goes by unconditional direct jumps before any other instruction runs
 pub(super) fn entry_jumps(bytes: &[u8], entry: usize) -> Vec<usize> {
     let mut hops = Vec::new();
     let mut at = entry;

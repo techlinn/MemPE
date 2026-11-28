@@ -15,8 +15,7 @@ use crate::unpack::x86::opcodes::MAX_INSTRUCTION;
 const MAX_BLOCK: usize = 0x200;
 const ROOM: usize = 0x100 * PAGE_SIZE;
 
-// vmp keeps pieces of its vm inside the functions it virtualized: they run from copies here,
-// so the trap on the program's code stays armed for the real entry
+// vmp runs vm pieces inside the functions it virtualized
 pub(super) struct CodeCache {
     kind: PeKind,
     copies: HashMap<usize, usize>,

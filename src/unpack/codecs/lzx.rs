@@ -63,7 +63,6 @@ impl<'a> Bits<'a> {
         }
     }
 
-    // the window may look past the end; skip refuses to use those bits
     fn peek(&mut self) -> u32 {
         while self.count < WINDOW_BITS {
             let byte = self.data.get(self.next).copied().unwrap_or(0);

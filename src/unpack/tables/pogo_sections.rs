@@ -104,7 +104,6 @@ fn pogo_record(
     Some((part, next))
 }
 
-// merged groups take on the characteristics of the standard section they merge into
 fn named_kind(names: &[Vec<u8>]) -> Option<SectionKind> {
     let first = names.first()?;
     let alone = names.iter().all(|name| name == first);
@@ -130,7 +129,6 @@ fn named_kind(names: &[Vec<u8>]) -> Option<SectionKind> {
     }
 }
 
-// tls callbacks are left out: a packer module may have placed that directory by inference
 fn code_addresses(restored: &[u8], model: &PeModel, entry: Option<usize>) -> Vec<usize> {
     let unwound = runtime_functions(restored, model)
         .into_iter()
@@ -161,7 +159,7 @@ pub(crate) fn pogo_sections(
         let stop = part.rva.checked_add(part.size)?.min(end);
         let name = prefix(&part.name);
         let opens = sections.last().is_none_or(|(_, last_end, _)| {
-            part.rva.is_multiple_of(alignment) && part.rva > *last_end // flush against the last part: no telling, kept together
+            part.rva.is_multiple_of(alignment) && part.rva > *last_end
         });
         match sections.last_mut() {
             Some((_, last_end, names)) if !opens => {
@@ -190,7 +188,7 @@ pub(crate) fn pogo_sections(
         let kind = match named_kind(names) {
             Some(SectionKind::Code) => SectionKind::Code,
             Some(kind) if !runs => kind,
-            _ => SectionKind::WritableCode, // names give no permissions: the superset
+            _ => SectionKind::WritableCode,
         };
 
         let mut padded = [0u8; 8];

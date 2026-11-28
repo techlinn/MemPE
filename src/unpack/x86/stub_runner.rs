@@ -11,7 +11,7 @@ use super::emulator::{
 use super::step_budget;
 use crate::pe::process_memory::ProcessMemory;
 
-const WRAPPER_BUDGET: usize = 1_000_000; // newer wrappers walk a module's whole export table before they jump
+const WRAPPER_BUDGET: usize = 1_000_000; // newer wrappers walk the whole export table
 const TRAMPOLINE_BUDGET: usize = 200_000;
 const VM_BUDGET: usize = 20_000_000;
 const VIRTUALIZED_BUDGET: usize = 2_000_000;
@@ -54,7 +54,7 @@ pub(crate) struct Landing {
 pub(crate) enum Argument {
     Callers(usize), // passed on from the caller's own arguments
     Value(u64),
-    Varies, // differs from run to run: past what the api takes
+    Varies,
 }
 
 pub(crate) struct WrappedCall {
@@ -75,7 +75,6 @@ impl StubRunner<'_> {
         self.agreed(|cpu, seed| cpu.destination(start, packer, seed))
     }
 
-    // the vm runs its own api calls on its own deeper stack; the wrapped api is the one it jumps to on the caller's frame
     pub(crate) fn through_vm(&self, start: u64) -> Option<u64> {
         self.agreed(|cpu, seed| cpu.through_vm(start, seed))
     }
@@ -107,8 +106,6 @@ impl StubRunner<'_> {
         self.agreed(|cpu, seed| cpu.trampoline_target(start, packer, seed))
     }
 
-    // a wrapper hands its caller the result of the api it wraps: of every api it calls, each answered
-    // with a buffer of its own, the one whose answer comes back to the caller is the wrapped one
     pub(crate) fn wrapped_call(&self, start: u64, back: u64) -> Option<WrappedCall> {
         let mut runs = self
             .each_seed(|cpu, seed| cpu.wrapped_call(start, back, seed))
@@ -439,7 +436,6 @@ impl Cpu<'_> {
         None
     }
 
-    // as a caller passes them: registers on x64, the stack above the return address on x86
     fn pass_call_arguments(&mut self, frame: u64, arguments: &[u64]) -> Option<()> {
         let width = u64::from(self.bits / 8);
         for (index, argument) in arguments.iter().enumerate() {
@@ -519,8 +515,8 @@ impl Cpu<'_> {
         Some(())
     }
 
-    // stdcall pops the same bytes on every return path, so every ret reached must agree
-    fn stdcall_cleanup(&self, entry: u64) -> Option<u64> {
+    // stdcall pops the same on every ret
+    pub(super) fn stdcall_cleanup(&self, entry: u64) -> Option<u64> {
         let mut work = vec![entry];
         let mut seen = HashSet::new();
         let mut cleanup = None;
@@ -603,8 +599,6 @@ impl CallStack {
     }
 }
 
-// a 32-bit argument loaded into ecx clears rcx's top half; an untouched rcx keeps it, so only a
-// value that differs from the caller's but holds its low half was passed on
 fn passes_low_half(now: u64, callers: u64) -> bool {
     now != callers && now == callers & u64::from(u32::MAX)
 }

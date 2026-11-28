@@ -1,5 +1,4 @@
 pub(crate) mod codecs;
-pub(crate) mod initial_data;
 pub(crate) mod packer_report;
 pub(crate) mod tables;
 pub(crate) mod wrapped_imports;
@@ -11,10 +10,8 @@ use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
 
-pub(crate) use initial_data::{FreshCopy, ImageAtEntry, StartAtEntry};
 pub(crate) use packer_report::{PackerId, PackerReport, Part, State};
 
-use crate::AppResult;
 use crate::pe::ProcessMemory;
 use crate::pe::bytes::read_pointer;
 use crate::pe::exports::ExportIndex;
@@ -22,9 +19,6 @@ pub(crate) use crate::pe::import_list::{ImportedFunction, ModuleImports, NameHin
 use crate::pe::parse::{parse_disk_image, parse_memory_image};
 use crate::pe::{IMAGE_SCN_MEM_WRITE, PeModel};
 
-pub(crate) const PACKER_HEADER_BYTES: &str =
-    "the packer's own bytes after the section table were cleared back to the linker's zero fill";
-pub(crate) use initial_data::{InitialData, from_copy_at_entry, with_initial_data};
 pub(crate) use x86::{find_pattern, find_patterns, hex, pattern_at};
 
 const MAX_PACKED_FILE: u64 = 512 * 1024 * 1024;
@@ -42,8 +36,6 @@ pub(crate) struct Origin<'a> {
     pub(crate) exports: &'a ExportIndex,
     pub(crate) memory: &'a ProcessMemory<'a>,
     pub(crate) disk: OnceCell<Option<Vec<u8>>>,
-    pub(crate) start_at_entry: Option<&'a StartAtEntry>,
-    pub(crate) at_entry: OnceCell<Option<AppResult<ImageAtEntry>>>,
 }
 
 pub(crate) fn file_base(file: &[u8], model: &PeModel) -> Option<usize> {
@@ -64,18 +56,13 @@ impl Origin<'_> {
         self.disk.get_or_init(read).as_deref()
     }
 
-    pub(crate) fn image_at_entry(&self) -> Option<&AppResult<ImageAtEntry>> {
-        let start = || Some((self.start_at_entry?)(self.file?));
-        self.at_entry.get_or_init(start).as_ref()
-    }
-
     pub(crate) fn linked_base(&self) -> Option<usize> {
         let file = self.read_file()?;
         let disk = parse_disk_image(file).ok()?;
         file_base(file, disk.model())
     }
 
-    // a packer may rewrite its section flags after the loader mapped them
+    // packers may rewrite section flags after mapping
     pub(crate) fn writable_sections(&self, memory: &PeModel) -> Vec<Range<usize>> {
         let writable = |model: &PeModel| -> Vec<Range<usize>> {
             model
@@ -113,7 +100,6 @@ pub(crate) fn need<T>(value: Option<T>, why: &'static str) -> Step<T> {
 pub(crate) struct Unpacked {
     pub(crate) image: Option<Vec<u8>>,
     pub(crate) findings: PackerFindings,
-    pub(crate) fresh: Option<FreshCopy>,
 }
 
 impl Unpacked {
@@ -125,12 +111,8 @@ impl Unpacked {
         image: Vec<u8>,
         report: PackerReport,
         imports: Option<PackerImports>,
-        fresh: Option<FreshCopy>,
     ) -> Step<Self> {
-        need(
-            parse_memory_image(&image).ok(),
-            "the restored image does not parse",
-        )?;
+        need(parse_memory_image(&image).ok(), "restored_unparsed")?;
 
         Ok(Self {
             image: Some(image),
@@ -139,7 +121,6 @@ impl Unpacked {
                 imports: imports.unwrap_or(PackerImports::Unknown),
                 packer_ranges: Vec::new(),
             },
-            fresh,
         })
     }
 
@@ -157,7 +138,6 @@ impl Unpacked {
                 imports: PackerImports::Unknown,
                 packer_ranges: Vec::new(),
             },
-            fresh: None,
         }
     }
 }
@@ -166,7 +146,7 @@ impl Unpacked {
 pub(crate) struct PackerFindings {
     pub(crate) report: PackerReport,
     pub(crate) imports: PackerImports,
-    pub(crate) packer_ranges: Vec<Range<usize>>, // its own sections left in the image: no program import lives there
+    pub(crate) packer_ranges: Vec<Range<usize>>,
 }
 
 #[derive(Clone)]
@@ -179,11 +159,4 @@ pub(crate) enum PackerImports {
         names: NameHints,
     },
     Unknown,
-}
-
-pub(crate) fn counted(count: usize, one: &str, many: &str) -> String {
-    match count {
-        1 => format!("1 {one}"),
-        count => format!("{count} {many}"),
-    }
 }

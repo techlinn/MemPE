@@ -23,11 +23,11 @@ use crate::unpack::tables::{
 use crate::unpack::x86::branches::{Branch, JUMP_REL32, direct_branches, rel32_target};
 use crate::unpack::x86::opcodes::{INT3, NOP, RET};
 use crate::unpack::x86::{StubRunner, WrapperLeadsTo};
-use crate::unpack::{Origin, PackerId, PackerReport, Part, Unpacked, from_copy_at_entry};
+use crate::unpack::{Origin, PackerId, PackerReport, Part, Unpacked};
 
 const WINLICENSE_SECTION: &[u8] = b".winlice"; // default name is all that marks winlicense
 const SECTION_NAMES: [&[u8]; 3] = [b".themida", WINLICENSE_SECTION, b".boot"]; // defaults a project can rename
-const MIN_ENGINE_SECTION: u32 = 0x8_0000; // its virtual machines and wrappers alone run to hundreds of kilobytes
+const MIN_ENGINE_SECTION: u32 = 0x8_0000;
 const FUNCTION_ALIGNMENT: usize = 16;
 const BEFORE_A_FUNCTION: [u8; 3] = [INT3, NOP, RET];
 const FUNCTION_BEGIN: usize = 0;
@@ -210,7 +210,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     let imports = imports::restore(&mut restored, &packed);
     let entry = entry_point::restore(&mut restored, &packed, &mut report);
     if !imports.wrapped() && entry.is_none() {
-        let reason = "nothing shows themida had unpacked it: no import it wrapped, no entry point";
+        let reason = "not_unpacked";
         return Some(Unpacked::detected_only(name, None, reason));
     }
 
@@ -270,19 +270,12 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         sections::Named::Nothing => {}
     }
 
-    let unmutated = demutation::analyse(&restored, &packed); // runs themida's code: before its sections go
+    let unmutated = demutation::analyse(&restored, &packed);
     sections::drop_engine(&mut restored, &packed, &mut report);
     demutation::apply(&mut restored, &packed, &unmutated, &mut report);
     sdk_macros::clean(&mut restored, &packed, &unmutated, &mut report);
 
-    let fresh = from_copy_at_entry(
-        image.bytes(),
-        &restored,
-        origin,
-        layout.original_end,
-        &mut report,
-    );
-    Unpacked::restored(restored, report, Some(iat), fresh).ok()
+    Unpacked::restored(restored, report, Some(iat)).ok()
 }
 
 fn layout(bytes: &[u8], model: &PeModel) -> Option<Layout> {

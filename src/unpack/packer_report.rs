@@ -16,6 +16,23 @@ pub(crate) enum PackerId {
     CodeVirtualizer,
 }
 
+impl PackerId {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Upx => "upx",
+            Self::AsPack => "aspack",
+            Self::Mpress => "mpress",
+            Self::PeCompact => "pecompact",
+            Self::Fsg => "fsg",
+            Self::Mew => "mew",
+            Self::Themida => "themida",
+            Self::WinLicense => "winlicense",
+            Self::VmProtect => "vmprotect",
+            Self::CodeVirtualizer => "code_virtualizer",
+        }
+    }
+}
+
 impl Display for PackerId {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
@@ -73,43 +90,43 @@ pub(crate) enum Part {
 }
 
 impl Part {
-    fn label(self) -> &'static str {
+    fn key(self) -> &'static str {
         match self {
             Self::Image => "image",
             Self::Headers => "headers",
-            Self::EntryPoint => "original entry point",
-            Self::EntryCode => "the entry point's first instructions",
+            Self::EntryPoint => "oep",
+            Self::EntryCode => "entry_code",
             Self::Imports => "imports",
             Self::Relocations => "relocations",
             Self::Resources => "resources",
-            Self::ResourceLayout => "resource layout",
-            Self::ResourceData => "resource data the packer blanked",
-            Self::IconGroups => "icon groups the packer overwrote",
+            Self::ResourceLayout => "resource_layout",
+            Self::ResourceData => "resource_data",
+            Self::IconGroups => "icon_groups",
             Self::Exports => "exports",
-            Self::ExportForwarders => "export forwarders",
-            Self::Tls => "TLS directory",
-            Self::TlsPointers => "the TLS directory's own pointers",
-            Self::Exceptions => "exception directory",
-            Self::LoadConfig => "load config",
-            Self::DelayImports => "delay imports",
-            Self::DebugDirectory => "debug directory",
-            Self::DebugEntries => "debug entries the packer erased",
-            Self::GuardFlags => "control flow guard flags the packer cleared",
-            Self::BuildTimestamp => "build timestamp",
-            Self::SectionTable => "section table",
-            Self::SectionSplit => "code and data sections",
-            Self::SectionNames => "section names",
-            Self::SectionFlags => "section flags",
+            Self::ExportForwarders => "export_forwarders",
+            Self::Tls => "tls",
+            Self::TlsPointers => "tls_pointers",
+            Self::Exceptions => "exceptions",
+            Self::LoadConfig => "load_config",
+            Self::DelayImports => "delay_imports",
+            Self::DebugDirectory => "debug_dir",
+            Self::DebugEntries => "debug_entries",
+            Self::GuardFlags => "guard_flags",
+            Self::BuildTimestamp => "timestamp",
+            Self::SectionTable => "section_table",
+            Self::SectionSplit => "section_split",
+            Self::SectionNames => "section_names",
+            Self::SectionFlags => "section_flags",
             Self::Code => "code",
-            Self::CodeAndData => "code and data",
-            Self::Unwind => "unwind info",
+            Self::CodeAndData => "code_data",
+            Self::Unwind => "unwind",
             Self::Overlay => "overlay",
-            Self::MutatedCode => "mutated code",
-            Self::VirtualizedCode => "virtualized code",
-            Self::EncryptedStrings => "encrypted strings",
-            Self::EngineCalls => "calls into the packer's engine",
-            Self::VmCalls => "calls into the packer's code",
-            Self::PackerSections => "the packer's sections",
+            Self::MutatedCode => "mutated_code",
+            Self::VirtualizedCode => "virtualized_code",
+            Self::EncryptedStrings => "encrypted_strings",
+            Self::EngineCalls => "engine_calls",
+            Self::VmCalls => "vm_calls",
+            Self::PackerSections => "packer_sections",
         }
     }
 }
@@ -138,14 +155,12 @@ pub(crate) struct Finding {
 
 impl Display for Finding {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        let label = self.part.label();
-        match (self.partly, label.starts_with("the ")) {
-            (true, true) => write!(formatter, "some of {label}")?,
-            (true, false) => write!(formatter, "some {label}")?,
-            (false, _) => formatter.write_str(label)?,
+        formatter.write_str(self.part.key())?;
+        if self.partly {
+            formatter.write_str("~")?;
         }
         match self.detail {
-            Some(detail) => write!(formatter, " ({detail})"),
+            Some(detail) => write!(formatter, ":{detail}"),
             None => Ok(()),
         }
     }
@@ -156,7 +171,7 @@ pub(crate) struct PackerReport {
     pub(crate) packer: PackerId,
     pub(crate) version: Option<String>,
     findings: Vec<Finding>,
-    pub(crate) notes: Vec<String>,
+    pub(crate) facts: Vec<(&'static str, String)>,
 }
 
 impl PackerReport {
@@ -165,8 +180,12 @@ impl PackerReport {
             packer,
             version,
             findings: Vec::new(),
-            notes: Vec::new(),
+            facts: Vec::new(),
         }
+    }
+
+    pub(crate) fn fact(&mut self, key: &'static str, value: impl Display) {
+        self.facts.push((key, value.to_string()));
     }
 
     pub(crate) fn restored(&mut self, part: Part) {
@@ -245,7 +264,7 @@ impl PackerReport {
 
     pub(crate) fn refuse_image(&mut self, detail: &'static str) {
         self.findings.clear();
-        self.notes.clear();
+        self.facts.clear();
         self.failed_with(Part::Image, detail);
     }
 

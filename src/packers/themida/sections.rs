@@ -138,7 +138,7 @@ pub(super) fn drop_engine(restored: &mut Vec<u8>, packed: &Packed<'_>, report: &
     let tail = packed.tail();
     let entry = read_u32(restored, model.entry_point_offset).map(|entry| entry as usize);
     if entry.is_ok_and(|entry| tail.contains(&entry)) {
-        report.failed_with(Part::PackerSections, "the entry point still runs in them");
+        report.failed_with(Part::PackerSections, "entry_inside");
         return;
     }
 
@@ -148,7 +148,7 @@ pub(super) fn drop_engine(restored: &mut Vec<u8>, packed: &Packed<'_>, report: &
             .is_some_and(|directory| tail.contains(&directory.rva().as_usize()))
     };
     if in_tail(restored, IMPORT_DIRECTORY) {
-        model.clear_directory(restored, IMPORT_DIRECTORY); // themida's imports; rebuild uses iat
+        model.clear_directory(restored, IMPORT_DIRECTORY);
     }
     if in_tail(restored, BASERELOC_DIRECTORY) {
         let _ = drop_relocation_blocks(restored, model, std::slice::from_ref(&tail)); // stub table fixes only themida's pages
@@ -160,10 +160,7 @@ pub(super) fn drop_engine(restored: &mut Vec<u8>, packed: &Packed<'_>, report: &
     let sections = section_count(restored, packed);
     let program = 0..packed.layout.original_end;
     if !evacuate(restored, model, &program, &tail, MOVED_TABLES_SECTION) {
-        report.failed_with(
-            Part::PackerSections,
-            "a table they hold had nowhere to move to",
-        );
+        report.failed_with(Part::PackerSections, "table_unmovable");
         return;
     }
 
@@ -186,16 +183,10 @@ pub(super) fn drop_engine(restored: &mut Vec<u8>, packed: &Packed<'_>, report: &
     });
 
     if pinned {
-        report.partly_failed(
-            Part::PackerSections,
-            "a table moved out of them still points at data they hold",
-        );
+        report.partly_failed(Part::PackerSections, "table_points_inside");
     }
     if dropped > 0 {
-        report.notes.push(format!(
-            "{} KiB of themida's sections dropped: its loader, virtual machines, import wrappers and the tables it added",
-            dropped / 1024
-        ));
+        report.fact("sections_dropped_kib", dropped / 1024);
     }
 }
 

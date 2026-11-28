@@ -114,7 +114,6 @@ struct OptionalShape {
     directory_relative: usize, // also the least optional header a loader takes
 }
 
-// field offsets below lie inside spans already checked with require_range
 fn parse_candidate(bytes: &[u8], nt_offset: usize, source: HeaderSource) -> AppResult<PeModel> {
     let header = parse_file_header(bytes, nt_offset)?;
     let optional_offset = nt_offset + PE_SIGNATURE.len() + FILE_HEADER_SIZE;

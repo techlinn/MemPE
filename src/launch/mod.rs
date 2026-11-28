@@ -38,7 +38,6 @@ use crate::pe::{self, CLR_DIRECTORY, PAGE_SIZE, PeKind};
 use crate::process::{DriveMap, FileIdentity};
 use crate::process::{LoadedModule, ProcessId, TargetProcess};
 use crate::rebuild::EntryPointRva;
-use crate::unpack::ImageAtEntry;
 use crate::windows_error;
 use crate::{AppError, AppResult};
 
@@ -98,7 +97,7 @@ pub(crate) fn launch(path: &Path, timeout: Duration) -> AppResult<Session> {
     })
 }
 
-// outer error: nothing was started; inner: the copy started but never stopped where mempe wanted
+// outer: nothing started; inner: never stopped
 fn start(path: &Path, timeout: Duration) -> AppResult<AppResult<Session>> {
     let started = Instant::now();
     let subject = Subject::read(path)?;
@@ -296,28 +295,6 @@ impl HostedDll {
         crate::process::mapped_file_name(process, base)
             .is_some_and(|path| path.eq_ignore_ascii_case(wanted)) // no file handle in the event
     }
-}
-
-pub(crate) fn image_at_entry(path: &Path, timeout: Duration) -> AppResult<ImageAtEntry> {
-    let session = start(path, timeout)??;
-    let entry = session.entry_point().ok_or_else(|| {
-        AppError::new("launch mode did not recognise the packer, so it stopped before the packer's loader ran")
-    })?;
-    let module = session
-        .target()?
-        .main_module
-        .ok_or_else(|| AppError::new("the started copy has no main image"))?;
-
-    let process = session.child.process.raw();
-    let size = image_size(process, module.base)?;
-    let bytes = remote_memory::read_whole_image(process, module.base, size)
-        .ok_or_else(|| AppError::new("part of the started copy's image could not be read"))?;
-
-    Ok(ImageAtEntry {
-        bytes,
-        base: module.base,
-        entry,
-    }) // dropping the session ends the copy
 }
 
 fn late() -> AppError {

@@ -495,7 +495,6 @@ impl InjectedHandler {
     }
 }
 
-// only a followed copy pushes a return address into trapped code
 fn called_by_copy(cache: Option<&CodeCache>, caller: usize) -> bool {
     cache.is_some_and(|cache| cache.pushed(caller))
 }

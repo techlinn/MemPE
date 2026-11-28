@@ -190,7 +190,7 @@ fn relocation_table_at(
                     match (points_inside, state) {
                         (true, _) => fixups += 1,
                         (false, Fixups::Used) => overwritten += 1,
-                        (false, Fixups::Pristine) => return None, // never ran: still link time pointers
+                        (false, Fixups::Pristine) => return None,
                     }
                 }
                 _ => return None,
@@ -266,7 +266,7 @@ fn blocks(table: &[u8]) -> impl Iterator<Item = (usize, Option<&[u8]>)> {
         let block = at.checked_add(size).and_then(|end| table.get(at..end));
         broken = block.is_none();
         at = at.saturating_add(size);
-        Some((page, block)) // none: claims more than the table holds
+        Some((page, block))
     })
 }
 

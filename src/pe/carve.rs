@@ -61,8 +61,6 @@ pub(crate) fn carve_embedded(memory: &[u8], source: CarveSource) -> CarveResult 
 
         attempts = attempts.saturating_add(1);
 
-        // nothing inside a jump is looked at; a carved file's inside is written out with it, a mapped
-        // image's is not
         let step = match candidate_at(memory, offset) {
             Candidate::File(embedded) => {
                 let length = embedded.length;
@@ -119,7 +117,6 @@ fn candidate_at(memory: &[u8], offset: usize) -> Candidate {
     })
 }
 
-// first raw bytes missing at the raw pointer, present at the rva
 fn mapped_layout(image: &PeImage<'_>) -> bool {
     let bytes = image.bytes();
     let first = image

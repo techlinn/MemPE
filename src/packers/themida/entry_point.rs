@@ -44,27 +44,27 @@ pub(super) fn restore(
         .and_then(|at| search.msvc_startup(restored, at));
 
     let found_by = match (compiled, obfuscated) {
-        (Some(_), _) => "the only match for a known compiler's startup code",
-        (None, Some(_)) => "the only function start whose jump into themida's virtual machine fits",
-        (None, None) => "the only uncalled function address themida kept",
+        (Some(_), _) => "compiler_startup",
+        (None, Some(_)) => "vm_jump_fits",
+        (None, None) => "kept_uncalled_address",
     };
     match (entry, obfuscated, rebuilt) {
-        (None, _, _) => report.failed_with(Part::EntryPoint, "no known runtime entry, no jump into themida, and no single address themida kept for it"),
+        (None, _, _) => report.failed_with(Part::EntryPoint, "no_candidate"),
         (Some(at), None, _) => {
             report.inferred(Part::EntryPoint, found_by);
             if jumps_into(restored, at, &packed.layout.engine) {
-                report.lost_with(Part::EntryCode, "it jumps into themida's sections");
+                report.lost_with(Part::EntryCode, "jumps_into_packer");
             }
         }
         (Some(_), Some(_), Some(())) => {
             report.inferred(Part::EntryPoint, found_by);
-            report.inferred(Part::EntryCode, "msvc startup, rebuilt from where themida's virtual machine went");
+            report.inferred(Part::EntryCode, "msvc_startup_from_vm");
         }
         (Some(at), Some(_), None) => {
             report.inferred(Part::EntryPoint, found_by);
             report.lost_with(Part::EntryCode, "virtualized");
-            if let Some(note) = search.where_entry_leads(at) {
-                report.notes.push(note);
+            if let Some(reached) = search.where_entry_leads(at) {
+                report.fact("entry_leads_to", reached);
             }
         }
     }
@@ -103,9 +103,7 @@ impl Search<'_> {
 
         let candidates: Vec<usize> = jumps.take(MAX_ENTRY_CANDIDATES + 1).collect();
         if candidates.len() > MAX_ENTRY_CANDIDATES {
-            report.notes.push(format!(
-                "more than {MAX_ENTRY_CANDIDATES} function starts jump into themida's sections, so none of them was tried as the entry point"
-            ));
+            report.fact("entry_candidates_over", MAX_ENTRY_CANDIDATES);
             return None;
         }
 
@@ -126,12 +124,9 @@ impl Search<'_> {
         let reached: Vec<String> = landings
             .iter()
             .filter_map(|landing| landing.address.checked_sub(base))
-            .map(|rva| format!("0x{rva:08X}"))
+            .map(|rva| format!("{rva:#x}"))
             .collect();
-        Some(format!(
-            "the entry point runs in themida's virtual machine and goes on to the program's code at {}, which is where to start reading",
-            reached.join(", then ")
-        ))
+        Some(reached.join(","))
     }
 
     fn starts_msvc_runtime(&mut self, entry: usize) -> bool {

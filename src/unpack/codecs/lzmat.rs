@@ -14,7 +14,6 @@ struct Nibbles<'a> {
 }
 
 impl Nibbles<'_> {
-    // fields are read wider than they are; within() refuses what was used past the end
     fn byte(&self, at: usize) -> u32 {
         u32::from(self.data.get(at).copied().unwrap_or(0))
     }

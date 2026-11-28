@@ -9,31 +9,25 @@ use crate::{AppError, AppResult};
 const IMAGE_ALIGNMENT: usize = 0x10000; // windows maps images on allocation granularity
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60); // vmp's virtual machine can take half a minute to start
 
-pub const HELP: &str = "mempe - Windows PE memory dumper and rebuilder\n\n\
-Usage:\n\
-  mempe.exe <file> [--timeout <seconds>] [-e|--entry-point <RVA>] [--raw-regions] [--only <name>]\n\
-  mempe.exe -p <PID> [-e|--entry-point <RVA>] [--raw-regions] [--only <name>]\n\
-  mempe.exe -w <program.exe> [-e|--entry-point <RVA>] [--raw-regions] [--only <name>]\n\
-  any of them takes -o|--output <folder>\n\
-  mempe.exe -h\n\n\
-<file> starts an exe or a dll (inside rundll32) under mempe, lets its packer\n\
-unpack it, and dumps it before the program's own code runs. The packer's\n\
-code does run, so use a virtual machine for files you do not trust.\n\
---timeout ends the attempt when the program's code is not reached in that\n\
-many seconds (60 by default).\n\
--w waits up to 24 hours for a new matching process. Press Ctrl+C to stop.\n\
---raw-regions also writes the untouched bytes of executable non-image\n\
-allocations that held no full PE. Off by default; it can add many files.\n\
---only writes just the images matching a module name, with or without its\n\
-extension, or a hex base address. Every image is still captured and indexed,\n\
-so imports resolve the same as in a full dump. --raw-regions still writes its\n\
-regions with --only.\n\
--e takes the entry point as a hex RVA, with or without 0x: 1A90 and 0x1A90 match.\n\n\
-Output goes to a folder named mempe inside the folder you run mempe from,\n\
-or to the folder -o names. report.txt there holds the whole report, the\n\
-findings about loaded DLLs the console leaves out included.\n\
-Exit codes: 0 done, 1 bad arguments or cancelled, 2 failed, 3 written but\n\
-incomplete; the last line says what is missing.\n";
+pub const HELP: &str = r"mempe - Windows PE memory dumper and unpacker
+
+usage:
+  mempe <file>             start an exe or dll, dump it at the original entry point
+  mempe -p <pid>           dump a running process
+  mempe -w <name.exe>      wait for a process with that name, then dump it
+
+options:
+  -d, --debug              print what was detected and done as key=value lines
+  -o, --output <dir>       output folder (default: .\mempe)
+  -e, --entry-point <rva>  entry point as a hex rva
+      --only <name|base>   write only the images matching a module name or hex base
+      --raw-regions        also write executable non-image regions holding no pe
+      --timeout <sec>      give up when <file> has not reached its entry point (default: 60)
+  -h, --help
+
+<file> runs the packer's code: use a vm for files you do not trust.
+exit codes: 0 done, 1 usage, 2 failed, 3 partial
+";
 
 pub enum ImageSelector {
     Base(usize),
@@ -75,6 +69,7 @@ pub struct Request {
     pub only: Option<ImageSelector>,
     pub timeout: Duration,
     pub folder: Option<PathBuf>,
+    pub debug: bool,
 }
 
 pub enum Command {
@@ -131,6 +126,7 @@ where
         only: options.only,
         timeout: options.timeout.unwrap_or(DEFAULT_TIMEOUT),
         folder: options.folder,
+        debug: options.debug,
     }))
 }
 
@@ -210,6 +206,7 @@ struct Options {
     only: Option<ImageSelector>,
     timeout: Option<Duration>,
     folder: Option<PathBuf>,
+    debug: bool,
 }
 
 fn parse_trailing_options(args: &mut impl Iterator<Item = OsString>) -> AppResult<Options> {
@@ -221,6 +218,7 @@ fn parse_trailing_options(args: &mut impl Iterator<Item = OsString>) -> AppResul
                 return Err(AppError::new("--raw-regions was given twice"));
             }
             "--raw-regions" => options.raw_regions = true,
+            "-d" | "--debug" => options.debug = true,
             "--only" => {
                 once(&options.only, "--only")?;
                 let name = args

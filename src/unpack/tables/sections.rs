@@ -80,7 +80,7 @@ pub(crate) fn flags_from_names(restored: &mut [u8], end: usize) -> Option<()> {
             let kind = linker_section_kind(name)?;
             Some((section.header_offset, kind.characteristics()))
         })
-        .collect::<Option<Vec<_>>>()?; // one name a linker does not give by itself and none is trusted
+        .collect::<Option<Vec<_>>>()?;
 
     for (header, characteristics) in flags {
         write_u32(
@@ -100,7 +100,6 @@ pub(crate) struct PlannedSection {
     pub(crate) kind: SectionKind,
 }
 
-// memory image: raw data sits at the rva
 fn section_header(
     name: &[u8; 8],
     rva: usize,
@@ -185,7 +184,6 @@ pub(crate) struct SectionHints {
     pub(crate) resources: Option<usize>,
 }
 
-// code_proven: the linker's code size covers every code section, so none lies past it
 pub(crate) fn name_sections(
     mut starts: Vec<usize>,
     end: usize,
@@ -194,7 +192,7 @@ pub(crate) fn name_sections(
 ) -> Vec<PlannedSection> {
     let unknown = match code_proven {
         true => SectionKind::Data,
-        false => SectionKind::WritableCode, // nothing says what it holds: the superset
+        false => SectionKind::WritableCode,
     };
 
     starts.sort_unstable();
@@ -288,12 +286,11 @@ pub(crate) fn linker_bounds(restored: &[u8], model: &PeModel, code: usize) -> Op
                     .all(|function| (start..code_end).contains(&function.begin))
         }
     };
-    all_code_covered.then_some(())?; // sizes of several code sections add up short of the last one's end
+    all_code_covered.then_some(())?;
 
     Some(LinkerBounds { code_end, data })
 }
 
-// a direct store of the program's code: an absolute or rip-relative address it writes in range
 pub(crate) fn code_stores_into(
     image: &[u8],
     base: usize,
@@ -333,7 +330,6 @@ pub(crate) fn code_stores_into(
     })
 }
 
-// a second code section after the first would be called or jumped to from it
 fn code_reaches_past(restored: &[u8], model: &PeModel, code: Range<usize>, end: usize) -> bool {
     let bits = model.kind.bits();
     let past = code.end..end;
@@ -516,7 +512,7 @@ pub(crate) fn cut_tail(restored: &mut Vec<u8>, model: &PeModel, from: usize) -> 
     Some(dropped)
 }
 
-// linkers zero-fill the headers past the section table, so anything else there is the packer's
+// linkers zero the headers past the section table
 pub(crate) fn clear_header_slack(restored: &mut [u8]) -> bool {
     let Ok(image) = parse_memory_image(restored) else {
         return false;

@@ -206,31 +206,6 @@ fn collision_policy(directory: &Path) -> AppResult<Option<CollisionPolicy>> {
     )
 }
 
-pub(crate) fn wants_fresh_copies(changes: &[(String, usize)]) -> AppResult<bool> {
-    if !std::io::stdin().is_terminal() {
-        return Ok(true);
-    }
-
-    for (name, changed) in changes {
-        println!("{name} changed {changed} bytes of its data since it started.");
-    }
-
-    let copies = match changes.len() {
-        1 => "a copy",
-        _ => "copies",
-    };
-    ask(
-        &format!(
-            "Also save {copies} with the starting data put back, which is more likely to run on its own? [Y/n]: "
-        ),
-        |answer| match answer {
-            "" | "y" | "yes" => Some(true),
-            "n" | "no" => Some(false),
-            _ => None,
-        },
-    )
-}
-
 fn ask<T>(question: &str, choice: impl Fn(&str) -> Option<T>) -> AppResult<T> {
     loop {
         print!("{question}");

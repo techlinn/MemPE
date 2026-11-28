@@ -32,7 +32,6 @@ mod rebuild;
 mod report;
 mod unpack;
 
-use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -45,10 +44,9 @@ use launch::Session;
 use packers::LayoutBasis;
 use process::{ProcessId, TargetProcess};
 use report::{
-    render_analysis, render_capture, render_launch, render_output, render_target, render_verdict,
-    render_warnings, write_report_file,
+    render_analysis, render_capture, render_findings, render_launch, render_output, render_target,
+    render_verdict,
 };
-use unpack::StartAtEntry;
 
 #[repr(u8)]
 enum Exit {
@@ -64,28 +62,31 @@ impl From<Exit> for ExitCode {
 }
 
 fn main() -> ExitCode {
-    let console = Console::new();
-    let code = start(&console);
+    let (console, code) = start();
 
     console.hold_if_alone();
     code
 }
 
-fn start(console: &Console) -> ExitCode {
+fn start() -> (Console, ExitCode) {
     match cli::parse(std::env::args_os()) {
         Ok(None) => {
             print!("{}", cli::HELP);
-            ExitCode::SUCCESS
+            (Console::new(false), ExitCode::SUCCESS)
         }
         Ok(Some(request)) => {
+            let console = Console::new(request.debug);
             console.banner();
             process::enable_debug_privilege();
-            run(console, request)
+
+            let code = run(&console, request);
+            (console, code)
         }
         Err(error) => {
+            let console = Console::new(false);
             console.error(format_args!("{error}"));
             eprintln!("\n{}", cli::HELP);
-            Exit::Usage.into()
+            (console, Exit::Usage.into())
         }
     }
 }
@@ -98,13 +99,14 @@ fn run(console: &Console, request: Request) -> ExitCode {
         only,
         timeout,
         folder,
+        debug: _,
     } = request;
 
     let watched = matches!(&command, Command::Watch(_));
     let mut output = match output_folder::prepare(folder) {
         Ok(Some(plan)) => plan,
         Ok(None) => {
-            console.warning(format_args!("Cancelled, nothing was written"));
+            console.info(format_args!("cancelled"));
             return Exit::Usage.into();
         }
         Err(error) => {
@@ -137,52 +139,46 @@ fn run(console: &Console, request: Request) -> ExitCode {
     let capture = match capture::capture(&target, raw_regions) {
         Ok(capture) => capture,
         Err(error) => {
-            console.error(format_args!("Capture failed: {error}"));
+            console.error(format_args!("capture: {error}"));
             return Exit::Failed.into();
         }
     };
 
     render_capture(console, &capture, session.is_some());
 
-    let start_at_entry = move |path: &Path| launch::image_at_entry(path, timeout);
     let mut outcome = dump::build(
         &target,
         capture,
         entry_point.or_else(|| session.as_ref().and_then(Session::entry_point)),
         only.as_ref(),
         &mut output,
-        session
-            .is_none()
-            .then_some(&start_at_entry as &StartAtEntry), // a launch dump is already at the entry
     )
     .finish();
     outcome.stopped_without_packer = session
         .as_ref()
         .is_some_and(|session| session.basis == LayoutBasis::NoPacker);
 
-    report_dump(console, &mut output, &outcome)
+    report_dump(console, &output, &outcome)
 }
 
 fn render_stability(console: &Console, target: &TargetProcess) {
     match capture::wait_until_stable(target) {
-        Ok(info) if info.settled => console.success(format_args!(
-            "Memory was stable after {} ms",
-            info.elapsed.as_millis()
-        )),
-        Ok(info) => console.warning(format_args!(
-            "Memory did not settle after {} ms; using the latest state",
-            info.elapsed.as_millis()
-        )),
-        Err(error) => console.warning(format_args!("Could not check memory stability: {error}")),
+        Ok(info) => console.debug(
+            "stable",
+            &[
+                format!("settled={}", u8::from(info.settled)),
+                format!("ms={}", info.elapsed.as_millis()),
+            ],
+        ),
+        Err(error) => console.warn(&[format!("stability_check=failed:{error}")]),
     }
 }
 
-fn report_dump(console: &Console, output: &mut OutputFolder, outcome: &DumpOutcome) -> ExitCode {
+fn report_dump(console: &Console, output: &OutputFolder, outcome: &DumpOutcome) -> ExitCode {
     render_output(console, output, outcome);
     render_analysis(console, outcome);
-    render_warnings(console, outcome);
+    render_findings(console, outcome);
     render_verdict(console, outcome);
-    write_report_file(console, output, outcome);
 
     match outcome.is_complete() {
         true => ExitCode::SUCCESS,
@@ -206,13 +202,11 @@ fn find_target(
         }
         Command::Pid(pid) => Ok((process::query(ProcessId::from(pid))?, None)),
         Command::Watch(name) => {
-            console.section("WATCH");
-            console.field("Process", format_args!("{name}"));
-            console.field("Status", format_args!("Waiting for a new process"));
-            console.blank();
+            console.info(format_args!("waiting for {name}"));
+            console.debug("watch", &[format!("name={name}")]);
 
             let target = process::watch(&name, &mut |notice| {
-                console.warning(format_args!("{notice}"));
+                console.warn(&[format!("watch={notice}")]);
             })?;
             Ok((target, None))
         }

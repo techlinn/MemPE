@@ -23,18 +23,17 @@ use crate::unpack::x86::compiler_entry::vb6_data_start;
 use crate::unpack::x86::opcodes::{LEA, MODRM_DISP32, MODRM_DISP32_MASK, MOV_IMM_RM};
 use crate::unpack::x86::opcodes::{MOV_REG_IMM32, POP_REG, PUSH_IMM32};
 use crate::unpack::{
-    InitialData, ModuleImports, Origin, PACKER_HEADER_BYTES, PackerId, PackerImports, PackerReport,
-    Part, Step, Unpacked, need, with_initial_data,
+    ModuleImports, Origin, PackerId, PackerImports, PackerReport, Part, Step, Unpacked, need,
 };
 
 pub(super) const MAX_CANDIDATES: usize = 32;
 pub(super) const MAX_STREAMS: usize = 256;
-pub(super) const TOO_MANY: &str = "too many stub candidates to tell apart";
+pub(super) const TOO_MANY: &str = "too_many_stubs";
 pub(super) const MODIFIED_STUB: &str = "(modified stub)";
-const DISAGREE: &str = "several stub candidates unpack to different programs";
+const DISAGREE: &str = "stubs_disagree";
 
 const DATA_NAME: [u8; 8] = *b".data\0\0\0";
-const SPLIT_BY_STREAMS: &str = "from packed streams, table positions and observed writes";
+const SPLIT_BY_STREAMS: &str = "streams_tables_writes";
 
 pub(super) const EBX: u8 = 3;
 pub(super) const ESI: u8 = 6;
@@ -74,7 +73,7 @@ pub(super) struct Placed {
     pub(super) beneath: Vec<u8>,
 }
 
-// fsg and mew unpack every section into one region and keep no section table of the program
+// fsg and mew keep no section table
 pub(super) struct MergedImage {
     pub(super) name: PackerId,
     pub(super) version: &'static str,
@@ -118,7 +117,6 @@ impl Evidence<'_> {
             })
     }
 
-    // the program ran and left it alone, or, before it ran, none of its code stores to it directly
     fn stays_clean(&self, range: Range<usize>, code: &Range<usize>) -> bool {
         match self.finished {
             true => !self.written(range),
@@ -126,7 +124,6 @@ impl Evidence<'_> {
         }
     }
 
-    // the program wrote it once it ran, or its code stores to it directly, run or not
     fn writes_to(&self, range: Range<usize>, code: &Range<usize>) -> bool {
         self.stores_into(code, &range) || self.written(range)
     }
@@ -224,7 +221,7 @@ fn restore_merged(image: &PeImage<'_>, origin: &Origin<'_>, merged: MergedImage)
         .is_some_and(|listed| stub_finished(image.bytes(), original, &listed.modules));
     if !finished {
         let copied = work.copy_program(program_inferred);
-        need(copied, "the unpacked program does not fit the image")?;
+        need(copied, "program_over_image")?;
     }
     let evidence = stub_evidence(
         image.bytes(),
@@ -239,7 +236,7 @@ fn restore_merged(image: &PeImage<'_>, origin: &Origin<'_>, merged: MergedImage)
     let imports = work.write_imports(listed);
     need(
         work.return_bytes_beneath_imports(beneath_imports.as_ref()),
-        "the bytes under the packer's import list do not fit the image",
+        "bytes_under_imports_over_image",
     )?;
 
     let kept_relocations =
@@ -256,7 +253,7 @@ fn restore_merged(image: &PeImage<'_>, origin: &Origin<'_>, merged: MergedImage)
     );
     need(
         work.repair_small_tables(pogo.as_deref()),
-        "the build timestamp does not fit the headers",
+        "timestamp_over_headers",
     )?;
 
     let relocations = check_relocations(&mut work.restored, model, program.end, kept_relocations);
@@ -265,7 +262,7 @@ fn restore_merged(image: &PeImage<'_>, origin: &Origin<'_>, merged: MergedImage)
 
     model.clear_directory(&mut work.restored, BOUND_IMPORT_DIRECTORY);
     if clear_header_slack(&mut work.restored) {
-        work.report.notes.push(PACKER_HEADER_BYTES.to_string()); // before new headers need the room
+        work.report.fact("header_slack", "cleared");
     }
 
     work.write_section_table(plan, &evidence);
@@ -273,30 +270,14 @@ fn restore_merged(image: &PeImage<'_>, origin: &Origin<'_>, merged: MergedImage)
         work.report.lost(Part::Relocations);
     }
 
-    let fresh = finished
-        .then(|| {
-            with_initial_data(
-                image.bytes(),
-                &work.restored,
-                InitialData {
-                    bytes: original,
-                    base: origin.linked_base().unwrap_or(origin.base), // from the file: link time pointers
-                },
-                origin.base,
-                program.end,
-                &[],
-            )
-        })
-        .flatten();
-
-    Unpacked::restored(work.restored, work.report, imports, fresh)
+    Unpacked::restored(work.restored, work.report, imports)
 }
 
 pub(super) fn write_entry(restored: &mut [u8], model: &PeModel, entry: usize) -> Step<()> {
     let written = u32::try_from(entry)
         .ok()
         .and_then(|entry| write_u32(restored, model.entry_point_offset, entry).ok());
-    need(written, "the entry point does not fit its header field")
+    need(written, "entry_over_field")
 }
 
 fn stub_evidence<'a>(
@@ -344,9 +325,7 @@ impl Restore<'_> {
 
         match inferred {
             Some(how) => self.report.inferred(Part::CodeAndData, how),
-            None => self
-                .report
-                .restored_with(Part::CodeAndData, "from the packed data"),
+            None => self.report.restored_with(Part::CodeAndData, "packed_data"),
         }
         Some(())
     }
@@ -464,10 +443,7 @@ impl Restore<'_> {
                 .collect(), // fsg 2.0 packs leaves from .rsrc start
         };
         match kept_in_packer {
-            Some(_) => self.report.inferred(
-                Part::Resources,
-                "laid out in the zero pages before the image's end",
-            ),
+            Some(_) => self.report.inferred(Part::Resources, "zero_pages_at_end"),
             None => {
                 let moved = restore_moved_resources(
                     &mut self.restored,
@@ -495,7 +471,7 @@ impl Restore<'_> {
     fn repair_small_tables(&mut self, pogo: Option<&[CoffGroup]>) -> Option<()> {
         let (model, base, end) = (self.model, self.base, self.program.end);
 
-        let laid_out = 0..self.image_end; // fsg 1.x overwrites a group's tail; the leaves were laid out again since
+        let laid_out = 0..self.image_end; // fsg 1.x overwrites a group's tail
         let icons = repair_icon_groups(&mut self.restored, model, &laid_out);
         self.report.record(Part::IconGroups, icons);
 

@@ -31,26 +31,16 @@ Here it is on a UPX-packed crackme:
 
 ```text
 > mempe.exe upx_crackme.exe
-
-LAUNCH
-  Stopped    at the original entry point, 0x00002700
-  Method     debugger
-
-TARGET
-  Name       upx_crackme.exe
-  Arch       x64
-
-OUTPUT
-  Main       .\mempe\upx_crackme.exe
-  Entry      0x00002700 (.text, unwind-covered)
-  Packer     UPX 5.30, restored headers, original entry point, imports, relocations, resources
-  Lost       debug entries the packer erased
-  DLLs       30
-
-DONE  Analysis-ready memory images
+mempe 0.7.0
+[*] stopped at oep 0x00002700 (50 ms)
+[*] upx_crackme.exe pid 29380 x64
+[+] detected UPX 5.30
+[+] restored headers, oep, imports, relocations, resources, debug dir
+[+] dumped to .\mempe\upx_crackme.exe
+[+] done
 ```
 
-`UPX0` and `UPX1` are gone. What comes out is the program as it was compiled, with its real entry point and import table. The `Lost` line is mempe being upfront: UPX deleted those debug entries when it packed the file, so nobody can bring them back.
+`UPX0` and `UPX1` are gone. What comes out is the program as it was compiled, with its real entry point and import table. If something can't be recovered, mempe says so instead of quietly handing you a broken dump, and `-d` shows everything it found and did as `key=value` lines.
 
 ## What you get
 
@@ -58,7 +48,6 @@ DONE  Analysis-ready memory images
 - Imports put back together, even when the packer trashed the import table or swapped every call for a stub
 - PEs that were mapped by hand or stashed in random memory, the kind the module list never shows you
 - Packers undone when mempe knows them (see [the table](#supported-packers))
-- For UPX, ASPack, MPRESS, PECompact, FSG and MEW, a second copy that starts on its own, built with the data the program began with
 - A report that tells you what it couldn't recover, so a broken dump never passes itself off as a good one
 
 ## How it works
@@ -101,11 +90,11 @@ From there it snapshots the process, finds every module plus any PE hiding in no
 | FSG | Supported | 1.0, 1.1, 1.2, 1.3, 1.31, 1.33, 2.0 and modified stubs |
 | MEW | Supported | 5, 10, 11 SE 1.2 and modified stubs |
 | Themida / WinLicense | Supported | 3.1.8 and 3.2.4, x86 and x64 |
-| VMProtect | Supported | 3.9.4 and 3.9.6, x86 and x64 |
+| VMProtect | Supported | 3.9.4, 3.9.6 and 3.10.4, x86 and x64 |
+| Code Virtualizer | Supported | 3.1.4 and 4.0.1, x86 and x64 |
 | Enigma Protector | Planned | - |
 | Enigma Virtual Box | Planned | - |
 | Obsidium | Planned | - |
-| Code Virtualizer | Planned | - |
 | Anything else | Generic dump | Any |
 
 Anything missing? [Open an issue](https://github.com/techlinn/MemPE/issues) and I'll add it.
@@ -138,12 +127,13 @@ mempe.exe -w target.exe
 | `--only <name or base>` | Only write the images you care about. Everything is still captured, so imports resolve the same |
 | `--raw-regions` | Also save executable memory with no PE in it, like shellcode |
 | `-o`, `--output <folder>` | Write somewhere other than the `mempe` folder |
+| `-d`, `--debug` | Print what was detected and done as `key=value` lines |
 | `--timeout <seconds>` | How long a started file gets to reach its entry point (60 by default) |
 | `-h`, `--help` | Shows the help |
 
-Everything lands in a `mempe` folder in the current directory, with a `report.txt` next to the dumps.
+Everything lands in a `mempe` folder in the current directory.
 
-A dump keeps the data exactly as it was while the program ran, so a program that sets itself up at startup usually crashes if you start the dump. For UPX, ASPack, MPRESS, PECompact, FSG and MEW, mempe can read the data the program started with out of the packed file, and offers to save a copy like `target.fresh.exe` that starts on its own. The main dump never changes.
+A dump keeps the data exactly as it was while the program ran. It is made to be read in a disassembler, not to be started again.
 
 To build it yourself, you need Windows 10 or later and stable Rust:
 
@@ -160,7 +150,7 @@ cargo build --release
 - Only x86 and x64 Windows PE files are supported.
 - mempe needs permission to read the target. Elevated targets need an elevated terminal, and protected processes can still say no.
 - Heavy API hashing or custom loaders can leave some imports unresolved. mempe counts those instead of dropping them quietly.
-- Dumps are for static analysis. Getting one to run again can take some manual work, unless mempe gave you a `.fresh` copy.
+- Dumps are for static analysis. They are not meant to run.
 
 ## When to reach for something else
 
@@ -177,7 +167,7 @@ mempe is about getting clean files out of a process. If you want to sweep proces
 
 ## Issues and contributing
 
-Hit a bug, a dump that came out wrong, or a packer mempe should know about? [Open an issue](https://github.com/techlinn/MemPE/issues) and I'll take a look. If you're reporting a bad dump, `report.txt` helps a lot, and so does the packer the target was built with.
+Hit a bug, a dump that came out wrong, or a packer mempe should know about? [Open an issue](https://github.com/techlinn/MemPE/issues) and I'll take a look. If you're reporting a bad dump, the output of `-d` helps a lot, and so does the packer the target was built with.
 
 Pull requests are welcome too. A new packer is a good place to start, since each one lives in its own file or folder under [`src/packers/`](src/packers).
 

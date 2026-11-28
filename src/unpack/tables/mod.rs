@@ -129,7 +129,6 @@ pub(crate) fn place(restored: &mut [u8], destination: usize, content: &[u8]) -> 
     Some(())
 }
 
-// a table that could not be rebuilt leaves no directory naming it
 pub(crate) fn restored_or_cleared(
     restored: &mut [u8],
     model: &PeModel,

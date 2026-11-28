@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::fmt::{Arguments, Display};
 use std::io::{IsTerminal, Write, stderr, stdin, stdout}; // writeln: a closed pipe must not panic
 
@@ -13,77 +12,86 @@ const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
 const YELLOW: &str = "\x1b[33m";
 const CYAN: &str = "\x1b[36m";
+const GRAY: &str = "\x1b[90m";
+
+const INFO: &str = "[*]";
+const GOOD: &str = "[+]";
+const WARN: &str = "[!]";
+const FAIL: &str = "[-]";
+
+const TAG_WIDTH: usize = 10;
+const DEBUG_WIDTH: usize = 110;
 
 pub(crate) struct Console {
+    debug: bool,
     stdout_color: bool,
     stderr_color: bool,
-    transcript: RefCell<String>, // what stdout showed, for the report file
 }
 
-pub(crate) const LABEL_WIDTH: usize = 10;
-
 impl Console {
-    pub(crate) fn new() -> Self {
-        let stdout_color = stdout().is_terminal() && enable_color(STD_OUTPUT_HANDLE);
-        let stderr_color = stderr().is_terminal() && enable_color(STD_ERROR_HANDLE);
+    pub(crate) fn new(debug: bool) -> Self {
         Self {
-            stdout_color,
-            stderr_color,
-            transcript: RefCell::default(),
+            debug,
+            stdout_color: stdout().is_terminal() && enable_color(STD_OUTPUT_HANDLE),
+            stderr_color: stderr().is_terminal() && enable_color(STD_ERROR_HANDLE),
         }
     }
 
-    pub(crate) fn transcript(&self) -> String {
-        self.transcript.borrow().clone()
+    pub(crate) fn is_debug(&self) -> bool {
+        self.debug
     }
 
     pub(crate) fn banner(&self) {
-        self.stdout(BOLD, format_args!("mempe {}", env!("CARGO_PKG_VERSION")));
-        self.blank();
+        let version = format!("mempe {}", env!("CARGO_PKG_VERSION"));
+        match self.stdout_color {
+            true => self.print(format_args!("{BOLD}{version}{RESET}")),
+            false => self.print(format_args!("{version}")),
+        }
     }
 
-    pub(crate) fn section(&self, name: &str) {
-        self.stdout(CYAN, format_args!("{name}"));
+    pub(crate) fn info(&self, message: Arguments<'_>) {
+        if !self.debug {
+            self.marked(CYAN, INFO, message);
+        }
     }
 
-    pub(crate) fn field(&self, name: &str, value: impl Display) {
-        self.stdout("", format_args!("  {name:<LABEL_WIDTH$} {value}"));
+    pub(crate) fn good(&self, message: Arguments<'_>) {
+        if !self.debug {
+            self.marked(GREEN, GOOD, message);
+        }
     }
 
-    pub(crate) fn success(&self, message: Arguments<'_>) {
-        self.stdout(GREEN, format_args!("  OK  {message}"));
+    pub(crate) fn done(&self) {
+        self.marked(GREEN, GOOD, format_args!("done"));
     }
 
-    pub(crate) fn warning(&self, message: Arguments<'_>) {
-        self.stdout(YELLOW, format_args!("  WARN  {message}"));
-    }
-
-    pub(crate) fn note(&self, message: Arguments<'_>) {
-        self.stdout("", format_args!("  NOTE  {message}"));
+    pub(crate) fn partial(&self, reasons: &[String]) {
+        let plain = |reason: &String| match reason.split_once('=') {
+            Some((what, count)) => format!("{} ({count})", what.replace('_', " ")),
+            None => reason.replace('_', " "),
+        };
+        let reasons = match self.debug {
+            true => reasons.join(" "),
+            false => reasons.iter().map(plain).collect::<Vec<_>>().join(", "),
+        };
+        self.marked(YELLOW, WARN, format_args!("partial: {reasons}"));
     }
 
     pub(crate) fn error(&self, message: Arguments<'_>) {
         let message = printable(message);
         if self.stderr_color {
-            let _ = writeln!(stderr(), "{RED}  ERROR  {message}{RESET}");
+            let _ = writeln!(stderr(), "{RED}{FAIL}{RESET} {message}");
         } else {
-            let _ = writeln!(stderr(), "  ERROR  {message}");
+            let _ = writeln!(stderr(), "{FAIL} {message}");
         }
     }
 
-    pub(crate) fn done(&self, message: Arguments<'_>) {
-        self.blank();
-        self.stdout(GREEN, format_args!("DONE  {message}"));
+    pub(crate) fn debug(&self, tag: &str, fields: &[String]) {
+        self.tagged(GRAY, tag, fields);
     }
 
-    pub(crate) fn partial(&self, message: Arguments<'_>) {
-        self.blank();
-        self.stdout(YELLOW, format_args!("PARTIAL  {message}"));
-    }
-
-    pub(crate) fn blank(&self) {
-        self.transcript.borrow_mut().push_str("\r\n");
-        let _ = writeln!(stdout());
+    pub(crate) fn warn(&self, fields: &[String]) {
+        self.tagged(YELLOW, "warn", fields);
     }
 
     pub(crate) fn hold_if_alone(&self) {
@@ -95,18 +103,37 @@ impl Console {
         }
     }
 
-    fn stdout(&self, color: &str, message: Arguments<'_>) {
-        let message = printable(message);
-        let mut transcript = self.transcript.borrow_mut();
-        transcript.push_str(&message);
-        transcript.push_str("\r\n");
-        drop(transcript);
-
-        if self.stdout_color && !color.is_empty() {
-            let _ = writeln!(stdout(), "{color}{message}{RESET}");
-        } else {
-            let _ = writeln!(stdout(), "{message}");
+    fn tagged(&self, color: &str, tag: &str, fields: &[String]) {
+        if !self.debug || fields.is_empty() {
+            return;
         }
+
+        let tag = format!("[{tag}]");
+        let tag = format!("{tag:<TAG_WIDTH$}");
+        let mut line = String::new();
+        for field in fields {
+            if !line.is_empty() && line.len() + field.len() + 1 > DEBUG_WIDTH {
+                self.marked(color, &tag, format_args!("{line}"));
+                line.clear();
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(field);
+        }
+        self.marked(color, &tag, format_args!("{line}"));
+    }
+
+    fn marked(&self, color: &str, marker: &str, message: Arguments<'_>) {
+        let message = printable(message);
+        match self.stdout_color {
+            true => self.print(format_args!("{color}{marker}{RESET} {message}")),
+            false => self.print(format_args!("{marker} {message}")),
+        }
+    }
+
+    fn print(&self, line: Arguments<'_>) {
+        let _ = writeln!(stdout(), "{line}");
     }
 }
 

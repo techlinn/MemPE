@@ -22,9 +22,8 @@ use crate::unpack::x86::branches::{REL32_LEN, relative};
 use crate::unpack::x86::opcodes::{CALL_MODRM, CALL_REL32, GROUP_FF, JUMP_REL32, LEA};
 use crate::unpack::x86::opcodes::{MODRM_DISP32, MODRM_DISP32_MASK, MOV_REG_IMM32};
 use crate::unpack::{
-    ImportedFunction, InitialData, ModuleImports, Origin, PACKER_HEADER_BYTES, PackerId,
-    PackerImports, PackerReport, Part, Refusal, Step, Unpacked, file_base, find_patterns, hex,
-    need, with_initial_data,
+    ImportedFunction, ModuleImports, Origin, PackerId, PackerImports, PackerReport, Part, Refusal,
+    Step, Unpacked, find_patterns, hex, need,
 };
 
 type Decoder = fn(&[u8], usize) -> Decoded;
@@ -191,15 +190,10 @@ fn data_block(
 
 fn follow_fixer(bytes: &[u8], stub: &Stub, kind: PeKind) -> Step<Finished> {
     if bytes.get(stub.fixer) != Some(&JUMP_REL32) {
-        return Err(Refusal(
-            "the import fixer does not start with the jump it writes when it is done",
-        ));
+        return Err(Refusal("fixer_jump_missing"));
     }
 
-    need(
-        fixer_exit_data(bytes, stub, kind),
-        "the import fixer's exit does not lead to an entry point and import list in the program",
-    )
+    need(fixer_exit_data(bytes, stub, kind), "fixer_exit_unresolved")
 }
 
 fn fixer_exit_data(bytes: &[u8], stub: &Stub, kind: PeKind) -> Option<Finished> {
@@ -245,37 +239,28 @@ fn restore(
     let written = u32::try_from(entry)
         .ok()
         .and_then(|entry| write_u32(&mut restored, model.entry_point_offset, entry).ok());
-    need(written, "the entry point does not fit the header")?;
+    need(written, "entry_over_field")?;
     if finished.entry.is_some() {
         report.restored(Part::EntryPoint);
     }
 
-    let ImportBlocks {
-        blocks,
-        original,
-        file_base,
-    } = import_blocks(&restored, stub, finished, origin, kind)?;
+    let blocks = import_blocks(&restored, stub, finished, origin, kind)?;
     let span = iat_span(
         blocks.iter().map(|block| (block.start, block.slots)),
         kind.pointer_width(),
     );
-    let (iat, iat_size) = need(span, "the import blocks do not form one address table")?;
+    let (iat, iat_size) = need(span, "import_blocks_split")?;
     model.clear_directory(&mut restored, IMPORT_DIRECTORY);
     let set = model.set_directory(&mut restored, IAT_DIRECTORY, iat, iat_size);
-    need(set, "the address table could not be declared")?;
+    need(set, "iat_undeclared")?;
     if blocks.iter().all(|block| block.listed.is_some()) {
         report.restored(Part::Imports);
     } else {
-        report.inferred(Part::Imports, "from the filled address table");
+        report.inferred(Part::Imports, "filled_iat");
     }
 
     let resources = restore_resources(&mut restored, model, stub.stub_start);
-    record_inferred(
-        &mut report,
-        Part::ResourceLayout,
-        resources,
-        "tree placed where msvc puts it",
-    );
+    record_inferred(&mut report, Part::ResourceLayout, resources, "msvc_place");
 
     let relocations = restore_relocations(&mut restored, model, stub);
     let relocation_section =
@@ -287,7 +272,7 @@ fn restore(
         &mut report,
         Part::ExportForwarders,
         forwarders,
-        "found by their text, table placed where msvc puts it",
+        "text_search_msvc_place",
     );
 
     let pogo = pogo_parts(&restored, model, stub.stub_start);
@@ -318,7 +303,7 @@ fn restore(
         .and_then(|parts| pogo_sections(parts, &restored, model, stub.stub_start, finished.entry));
     model.clear_directory(&mut restored, BOUND_IMPORT_DIRECTORY);
     if clear_header_slack(&mut restored) {
-        report.notes.push(PACKER_HEADER_BYTES.to_string()); // before new headers need the room
+        report.fact("header_slack", "cleared");
     }
     write_section_table(
         &mut restored,
@@ -331,23 +316,9 @@ fn restore(
     );
 
     let modules = listed_modules(&blocks);
-    let imports = PackerImports::Listed(need(modules, "an import block lies past 4 GiB")?);
+    let imports = PackerImports::Listed(need(modules, "import_block_over_4gib")?);
 
-    let fresh = original.zip(file_base).and_then(|(original, file_base)| {
-        with_initial_data(
-            image.bytes(),
-            &restored,
-            InitialData {
-                bytes: &original,
-                base: file_base,
-            },
-            base,
-            stub.stub_start,
-            &[],
-        )
-    });
-
-    Unpacked::restored(restored, report, Some(imports), fresh)
+    Unpacked::restored(restored, report, Some(imports))
 }
 
 fn record_inferred(
@@ -362,19 +333,13 @@ fn record_inferred(
     }
 }
 
-struct ImportBlocks {
-    blocks: Vec<IatBlock>,
-    original: Option<Vec<u8>>,
-    file_base: Option<usize>,
-}
-
 fn import_blocks(
     restored: &[u8],
     stub: &Stub,
     finished: &Finished,
     origin: &Origin<'_>,
     kind: PeKind,
-) -> Step<ImportBlocks> {
+) -> Step<Vec<IatBlock>> {
     let scan = |listing: &[u8]| {
         iat_blocks(
             restored,
@@ -387,34 +352,18 @@ fn import_blocks(
     };
 
     let file = origin.read_file();
-    let originals = original_images(file, restored.len(), kind);
-    let file_base = originals.as_ref().map(|(file_base, _)| *file_base);
-    let from_file = originals.and_then(|(_, images)| {
+    let from_file = original_images(file, restored.len(), kind).and_then(|images| {
         images
             .filter(|image| matches_memory(image, restored))
             .find_map(|image| {
-                scan(&image)
-                    .filter(|blocks| blocks.iter().all(|block| block.listed.is_some()))
-                    .map(|blocks| (blocks, image))
+                scan(&image).filter(|blocks| blocks.iter().all(|block| block.listed.is_some()))
             })
     });
 
-    let (blocks, original) = match from_file {
-        Some((blocks, image)) => (blocks, Some(image)),
-        None => (
-            need(
-                scan(restored),
-                "the import blocks the stub fills could not be read",
-            )?,
-            None,
-        ),
-    };
-
-    Ok(ImportBlocks {
-        blocks,
-        original,
-        file_base,
-    })
+    match from_file {
+        Some(blocks) => Ok(blocks),
+        None => need(scan(restored), "import_blocks_unreadable"),
+    }
 }
 
 fn write_section_table(
@@ -504,10 +453,9 @@ fn original_images(
     file: Option<&[u8]>,
     image_size: usize,
     kind: PeKind,
-) -> Option<(usize, impl Iterator<Item = Vec<u8>>)> {
+) -> Option<impl Iterator<Item = Vec<u8>>> {
     let file = file?;
     let disk = parse_disk_image(file).ok()?;
-    let file_base = file_base(file, disk.model())?;
     let section = disk.model().sections.first()?;
     let first = section.virtual_address().as_usize();
     let raw = section.raw_pointer as usize;
@@ -527,7 +475,7 @@ fn original_images(
         unfilter(image.get_mut(first..)?, kind);
         Some(image)
     });
-    Some((file_base, images))
+    Some(images)
 }
 
 fn decompress_lzma(stream: &[u8], size: usize) -> Decoded {

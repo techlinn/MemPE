@@ -24,3 +24,25 @@ pub(crate) const MODRM_DISP32_MASK: u8 = 0xC7; // the mod and rm fields
 pub(crate) const CALL_MODRM: u8 = 0x15; // ff /2 through [disp32]
 pub(crate) const JUMP_MODRM: u8 = 0x25; // ff /4 through [disp32]
 pub(crate) const INDIRECT_LEN: usize = 6; // ff, modrm, disp32
+
+// intel's recommended nops, one per length
+const NOPS: [&[u8]; 9] = [
+    &[0x90],
+    &[0x66, 0x90],
+    &[0x0F, 0x1F, 0x00],
+    &[0x0F, 0x1F, 0x40, 0x00],
+    &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+    &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+    &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+    &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+];
+
+pub(crate) fn nop_fill(bytes: &mut [u8]) {
+    let mut at = 0;
+    while at < bytes.len() {
+        let nop = NOPS[(bytes.len() - at).min(NOPS.len()) - 1];
+        bytes[at..at + nop.len()].copy_from_slice(nop);
+        at += nop.len();
+    }
+}

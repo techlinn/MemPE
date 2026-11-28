@@ -9,20 +9,20 @@ use std::panic::AssertUnwindSafe;
 use self::disk_file::{
     captured, crt_api_sets, packed_file, rebuild_with_disk_headers, with_overlay,
 };
-use self::file_names::{embedded_label, image_name, output_name, with_suffix};
+use self::file_names::{embedded_label, image_name, output_name};
 use self::raw_regions::{push_embedded, push_raw_regions, push_region_embedded};
 pub(crate) use self::summary::CaptureCounts;
 use self::summary::artifact_info;
 pub(crate) use self::summary::{DumpOutcome, DumpSummary, FileReport};
 use crate::capture::{Capture, CapturedImage, FileBacking};
 use crate::cli::ImageSelector;
-use crate::dump::output_folder::{OutputFile, OutputFolder, WrittenFile, wants_fresh_copies};
+use crate::dump::output_folder::{OutputFile, OutputFolder, WrittenFile};
 use crate::pe::NTDLL;
 use crate::pe::{self, ExportIndex, ExportStats, Process, ProcessMemory};
 use crate::process::TargetProcess;
 use crate::rebuild::EntryPointRva;
 use crate::rebuild::{self, DiskImage, RebuiltFile};
-use crate::unpack::{PackerId, StartAtEntry};
+use crate::unpack::PackerId;
 use crate::{AppError, AppResult};
 
 pub(crate) struct BuildFailure {
@@ -31,16 +31,9 @@ pub(crate) struct BuildFailure {
     pub(crate) error: AppError,
 }
 
-struct FreshInfo {
-    dump_name: String,
-    base: usize,
-    changed_bytes: usize,
-}
-
 pub(crate) struct BuiltDump<'a> {
     output: &'a mut OutputFolder,
     files: Vec<WrittenFile<FileReport>>,
-    fresh: Vec<OutputFile<FreshInfo>>,
     failures: Vec<BuildFailure>,
     main_rebuilt: bool,
     dll_failures: usize,
@@ -64,37 +57,11 @@ impl BuiltDump<'_> {
         true
     }
 
-    pub(crate) fn finish(mut self) -> DumpOutcome {
+    pub(crate) fn finish(self) -> DumpOutcome {
         let summary = DumpSummary::from_artifacts(&self.files);
-
-        let changes = self
-            .fresh
-            .iter()
-            .map(|file| (file.context.dump_name.clone(), file.context.changed_bytes))
-            .collect::<Vec<_>>();
-        let wanted = match changes.is_empty() {
-            true => Ok(false),
-            false => wants_fresh_copies(&changes),
-        };
-
-        let mut fresh_copies = Vec::new();
-        for file in self.fresh {
-            let (name, base) = (file.preferred_name.clone(), file.context.base);
-            let saved = match &wanted {
-                Ok(false) => continue,
-                Ok(true) => self.output.write(file).map(|written| written.path),
-                Err(error) => Err(AppError::new(error.to_string())),
-            };
-
-            match saved {
-                Ok(path) => fresh_copies.push(path),
-                Err(error) => self.failures.push(BuildFailure { name, base, error }),
-            }
-        }
 
         DumpOutcome {
             artifacts: self.files,
-            fresh_copies,
             failures: self.failures,
             summary,
             export_stats: self.export_stats,
@@ -113,7 +80,6 @@ pub(crate) fn build<'a>(
     entry_point: Option<EntryPointRva>,
     only: Option<&ImageSelector>,
     output: &'a mut OutputFolder,
-    start_at_entry: Option<&StartAtEntry>,
 ) -> BuiltDump<'a> {
     let counts = CaptureCounts {
         executable_non_image_allocations: capture.executable_non_image_allocations,
@@ -163,7 +129,6 @@ pub(crate) fn build<'a>(
     let process = Process {
         exports: &exports,
         memory: &memory,
-        start_at_entry,
     };
 
     let mut report = empty_report(target, &images, exports.stats(), counts, output);
@@ -219,13 +184,6 @@ fn build_selected(
         selected = selected.saturating_add(1);
         main_selected |= image.is_main;
         push_embedded(target, image, report);
-
-        let process = Process {
-            start_at_entry: process
-                .start_at_entry
-                .filter(|_| image.is_main || only.is_some()), // each start can take the whole launch timeout
-            ..process
-        };
         build_image(target, image, process, entry_point, report);
     }
 
@@ -257,7 +215,7 @@ fn mark_resource_protection(images: &[CapturedImage], report: &mut BuiltDump<'_>
     }
 }
 
-// wow64 maps two, and a clean copy may be mapped beside the hooked one
+// wow64 maps two
 fn resource_lookups_hooked(images: &[CapturedImage]) -> bool {
     images
         .iter()
@@ -300,7 +258,6 @@ fn empty_report<'a>(
     BuiltDump {
         output,
         files: Vec::with_capacity(images.len()),
-        fresh: Vec::new(),
         failures: Vec::new(),
         main_rebuilt: false,
         dll_failures,
@@ -318,31 +275,12 @@ fn build_image(
     report: &mut BuiltDump<'_>,
 ) {
     let image_entry_point = if image.is_main { entry_point } else { None };
-    let (mut rebuilt, mut overlay) = match rebuild_image(image, process, image_entry_point) {
+    let (rebuilt, overlay) = match rebuild_image(image, process, image_entry_point) {
         Ok(rebuilt) => with_overlay(image, rebuilt),
         Err(error) => return record_failure(target, image, error, report),
     };
 
     let preferred_name = output_name(target, image, rebuilt.info.is_dll);
-    let fresh_name = with_suffix(&preferred_name, ".fresh");
-    if let Some(error) = overlay.fresh_dropped.take() {
-        report.failures.push(BuildFailure {
-            name: fresh_name.clone(),
-            base: image.base,
-            error,
-        });
-    }
-
-    let fresh = rebuilt.fresh.take().map(|fresh| OutputFile {
-        preferred_name: fresh_name,
-        bytes: fresh.bytes,
-        context: FreshInfo {
-            dump_name: preferred_name.clone(),
-            base: image.base,
-            changed_bytes: fresh.changed,
-        },
-    });
-
     let saved = report.save(OutputFile {
         preferred_name,
         bytes: rebuilt.bytes,
@@ -350,7 +288,6 @@ fn build_image(
     });
 
     report.main_rebuilt |= image.is_main && saved;
-    report.fresh.extend(fresh.filter(|_| saved));
 }
 
 fn record_failure(

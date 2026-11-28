@@ -305,7 +305,6 @@ pub(crate) fn code_referenced_slots(
         .collect()
 }
 
-// the packer's own code calls its own pointers, never the program's imports
 pub(super) fn find_code_references(
     image: &PeImage<'_>,
     observed_base: usize,
@@ -471,7 +470,6 @@ fn decode_x64_store(memory: &[u8], observed_base: usize, instruction: usize) -> 
     }
 }
 
-// code takes the address of data it owns; it reaches its import slots only through their contents
 fn decode_address_taken(
     memory: &[u8],
     observed_base: usize,
@@ -515,7 +513,6 @@ fn decode_address_taken(
         .then(|| Some((u32::try_from(slot).ok()?, how)))?
 }
 
-// a register given a data address and then stored through with an index fills an array the program owns
 fn indexed_stores(
     memory: &[u8],
     observed_base: usize,

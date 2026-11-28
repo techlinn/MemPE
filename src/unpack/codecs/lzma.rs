@@ -239,7 +239,6 @@ impl Models {
         Ok(byte as u8)
     }
 
-    // none: one byte from the last distance
     fn repeat(
         &mut self,
         range: &mut RangeDecoder<'_>,
@@ -361,7 +360,6 @@ pub(crate) fn decompress(source: &[u8], properties: &Properties, size: usize) ->
             };
             length
         } else {
-            // the size is not reached yet, so an end marker is early
             models
                 .new_match(&mut range, &mut history, position_state)?
                 .ok_or(DecodeError::Truncated)?

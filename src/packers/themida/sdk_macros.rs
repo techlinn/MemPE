@@ -7,7 +7,6 @@ use super::demutation::{UnmutatedRegions, entries, referenced_starts, region};
 use super::{Functions, Packed};
 use crate::pe::bytes::{read_u16, write_u16};
 use crate::pe::{DYNAMIC_BASE, PeKind};
-use crate::unpack::counted;
 use crate::unpack::tables::{SectionKind, place_table};
 use crate::unpack::x86::branches::{REL32_LEN, instructions};
 use crate::unpack::x86::opcodes::{INT3, LEA, MODRM_DISP32, MOV_REG_IMM32, NOP, PUSH_IMM32, REX_W};
@@ -35,52 +34,32 @@ pub(super) fn clean(
 ) {
     let regions = bound_virtualized(restored, packed, unmutated);
     if regions.entered > 0 {
-        report.lost_with(
-            Part::VirtualizedCode,
-            "behind jumps into themida's sections that are not mutated code",
-        );
-        report.notes.push(format!(
-            "{} from the program's code into themida's sections do not lead to mutated code and are left as they are, taken as entries to its virtual machines; {} of them padded with int3 up to where themida hands back to native code",
-            counted(regions.entered, "jump", "jumps"),
-            regions.bounded
-        ));
+        report.lost_with(Part::VirtualizedCode, "behind_vm_jumps");
+        report.fact("vm_entries", regions.entered);
+        report.fact("vm_entries_bounded", regions.bounded);
     }
     if regions.untried > 0 {
-        report.notes.push(format!(
-            "{} of those jumps were not followed to where they hand back: only the first {MAX_VM_REGIONS} are, and none after {MAX_FAILED_REGIONS} that never came back",
-            regions.untried
-        ));
+        report.fact("vm_entries_untried", regions.untried);
+        report.fact("vm_entries_tried_max", MAX_VM_REGIONS);
+        report.fact("vm_entries_stuck_max", MAX_FAILED_REGIONS);
     }
 
     let calls = hidden_strings(restored, packed);
     let placed = place_strings(restored, packed, &calls.hidden);
     if placed.written > 0 {
-        report.inferred(
-            Part::EncryptedStrings,
-            "what themida's engine calls hand back reads as text",
-        );
-        report.notes.push(format!(
-            "{} handed back by calls into themida's engine written into the image and pointed at from the code",
-            counted(placed.written, "string", "strings")
-        ));
+        report.inferred(Part::EncryptedStrings, "engine_returns_text");
+        report.fact("strings_placed", placed.written);
     }
     if placed.fixed_base {
-        report.notes.push(
-            "the image is no longer marked as relocatable: the rebuilt string loads hold absolute addresses and no fixups were added for them"
-                .to_owned(),
-        );
+        report.fact("dynamic_base", "cleared");
     }
     if calls.unread + calls.untried + (calls.hidden.len() - placed.written) > 0 {
-        report.partly_failed(
-            Part::EngineCalls,
-            "no single string or value came back from them",
-        );
+        report.partly_failed(Part::EngineCalls, "no_single_result");
     }
     if calls.untried > 0 {
-        report.notes.push(format!(
-            "{} into themida's engine were not run: only the first {MAX_STRING_STUBS} are, and none after {MAX_STUCK_STUBS} that never came back",
-            counted(calls.untried, "call", "calls")
-        ));
+        report.fact("engine_calls_untried", calls.untried);
+        report.fact("engine_calls_tried_max", MAX_STRING_STUBS);
+        report.fact("engine_calls_stuck_max", MAX_STUCK_STUBS);
     }
 
     let anchors: BTreeSet<usize> = packed
@@ -90,16 +69,10 @@ pub(super) fn clean(
         .collect();
     let filler = clear_filler(restored, &packed.code, packed.kind().bits(), &anchors);
     if filler.cleared > 0 {
-        report.notes.push(format!(
-            "{} of register moves that change nothing, next to a jump or call into themida's sections, turned into nops; they look like what themida leaves in place of sdk markers",
-            counted(filler.cleared, "run", "runs")
-        ));
+        report.fact("filler_runs_nopped", filler.cleared);
     }
     if filler.left > 0 {
-        report.notes.push(format!(
-            "{} of such moves left as they are: nothing ties them to themida",
-            counted(filler.left, "run", "runs")
-        ));
+        report.fact("filler_runs_left", filler.left);
     }
 }
 
@@ -120,7 +93,7 @@ fn bound_virtualized(
     let functions = Functions::read(restored, packed.model());
     let returned = |found: &[Landing]| {
         found.last().is_some_and(|landing| landing.balanced) || found.len() >= MAX_LANDINGS
-    }; // a landing on a lower stack was called: a native callee, not the hand-back
+    };
 
     let branches = packed.branches(restored);
     let jumps = entries(restored, packed, &branches);

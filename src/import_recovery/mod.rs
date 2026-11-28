@@ -267,7 +267,6 @@ pub(crate) fn build_iat_plan(
     plan
 }
 
-// an indexed array runs on to its section's end, or to the first slot code calls through
 fn program_arrays(image: &PeImage<'_>, references: &CodeReferences) -> BTreeSet<u32> {
     let model = image.model();
     let width = model.kind.pointer_width();
@@ -332,8 +331,7 @@ fn start_plan(
     (plan, references.slots)
 }
 
-// aliases at one address (ucrt's _exit and _Exit) are told apart by who calls them: msvc's
-// startup code, linked into every msvc exe, imports its own fixed names
+// ucrt's _exit and _Exit share an address
 fn startup_hints(image: &PeImage<'_>, observed_base: usize) -> NameHints {
     let bytes = image.bytes();
     let model = image.model();

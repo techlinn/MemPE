@@ -7,7 +7,6 @@ pub(crate) mod jcalg1;
 pub(crate) mod lzma;
 pub(crate) mod lzmat;
 pub(crate) mod lzx;
-pub(crate) mod nrv;
 
 use crate::pe::MAX_IMAGE_SIZE;
 use crate::pe::bytes::read_u32;
@@ -27,12 +26,12 @@ pub(crate) enum DecodeError {
 impl DecodeError {
     pub(crate) fn describe(self) -> &'static str {
         match self {
-            Self::Truncated => "its packed data ends early",
-            Self::BadDistance => "a match in its packed data reaches before the start",
-            Self::Overrun => "its packed data decodes past the size it declares",
-            Self::BadHeader => "its packed data has an unknown header",
-            Self::TooLarge => "its packed data declares an impossible size",
-            Self::Corrupt => "its packed data is corrupt",
+            Self::Truncated => "packed_data_truncated",
+            Self::BadDistance => "bad_match_distance",
+            Self::Overrun => "decodes_past_size",
+            Self::BadHeader => "unknown_packed_header",
+            Self::TooLarge => "impossible_size",
+            Self::Corrupt => "packed_data_corrupt",
         }
     }
 }

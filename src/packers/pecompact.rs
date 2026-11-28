@@ -26,9 +26,8 @@ use crate::unpack::tables::{
     restore_tls, restored_or_cleared, safeseh_field, unique,
 };
 use crate::unpack::{
-    ImportedFunction, InitialData, ModuleImports, Origin, PackerId, PackerReport, Part, Refusal,
-    Step, Unpacked, file_base, find_pattern, find_patterns, hex, need, pattern_at,
-    with_initial_data,
+    ImportedFunction, ModuleImports, Origin, PackerId, PackerReport, Part, Refusal, Step, Unpacked,
+    file_base, find_pattern, find_patterns, hex, need, pattern_at,
 };
 
 const NAME: PackerId = PackerId::PeCompact;
@@ -181,7 +180,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         return Some(Unpacked::detected_only(
             NAME,
             version,
-            "its loader tables could not be read",
+            "loader_tables_unreadable",
         ));
     };
 
@@ -202,17 +201,14 @@ fn restore(
     let mut restored = image.bytes().to_vec();
     let original = packed.original_image();
 
-    let entry = need(
-        packed.host_field(HOST_ENTRY),
-        "the loader holds no entry point",
-    )?;
+    let entry = need(packed.host_field(HOST_ENTRY), "no_loader_entry")?;
     if entry >= end {
-        return Err(Refusal("the loader's entry point is past the program"));
+        return Err(Refusal("loader_entry_outside"));
     }
 
     let unpacked = stub_finished(image, packed, original.is_some())?;
 
-    let first = need(model.sections.first(), "the image has no sections")?;
+    let first = need(model.sections.first(), "no_sections")?;
     let image_start = first.virtual_address().as_usize();
     let program = image_start..end;
     let from_packed = copy_program(&mut restored, &program, original.as_deref(), unpacked)?;
@@ -220,31 +216,25 @@ fn restore(
     let mut report = PackerReport::new(NAME, version);
     if from_packed {
         let source = match packed.in_memory {
-            true => "from the packed sections",
-            false => "from the packed file",
+            true => "packed_sections",
+            false => "packed_file",
         };
         report.restored_with(Part::CodeAndData, source);
     } else if packed.in_memory {
-        report.inferred(
-            Part::CodeAndData,
-            "taken as unpacked because the stock entry stub is gone",
-        );
+        report.inferred(Part::CodeAndData, "entry_stub_gone");
     }
 
     let written = u32::try_from(entry)
         .ok()
         .and_then(|entry| write_u32(&mut restored, model.entry_point_offset, entry).ok());
-    need(written, "the entry point does not fit the header")?;
+    need(written, "entry_over_field")?;
     report.restored(Part::EntryPoint);
 
     let modules = listed_modules(packed, original.as_deref(), &restored, model, from_packed);
     let imports = modules.and_then(|modules| apply_listed_imports(&mut restored, model, modules));
     match (&imports, &original) {
         (Some(_), Some(_)) => report.restored(Part::Imports),
-        (Some(_), None) => report.inferred(
-            Part::Imports,
-            "names matched by resolved address among strings left in memory",
-        ),
+        (Some(_), None) => report.inferred(Part::Imports, "names_by_address"),
         (None, _) => report.failed(Part::Imports),
     }
 
@@ -303,40 +293,20 @@ fn restore(
     }
 
     match cover_stripped_pointers(&mut restored, model) {
-        Some(true) => report.inferred(
-            Part::Relocations,
-            "entries added for the TLS and handler table pointers",
-        ),
+        Some(true) => report.inferred(Part::Relocations, "added_tls_handler_entries"),
         Some(false) => {}
-        None => report.partly_failed(Part::Relocations, "directory pointers are not in the table"),
+        None => report.partly_failed(Part::Relocations, "directory_pointers_unlisted"),
     }
 
     write_section_table(&mut restored, model, sections, from_linker, &mut report);
 
     model.clear_directory(&mut restored, BOUND_IMPORT_DIRECTORY);
 
-    let fresh = original.filter(|_| !from_packed).and_then(|original| {
-        with_initial_data(
-            image.bytes(),
-            &restored,
-            InitialData {
-                bytes: &original,
-                base: packed.base,
-            },
-            origin.base,
-            end,
-            &[],
-        )
-    });
-
-    Unpacked::restored(restored, report, imports, fresh)
+    Unpacked::restored(restored, report, imports)
 }
 
 fn stub_finished(image: &PeImage<'_>, packed: &PackedImage, decoded: bool) -> Step<bool> {
-    let stub = need(
-        packed.host_field(HOST_STUB),
-        "the loader holds no stub address",
-    )?;
+    let stub = need(packed.host_field(HOST_STUB), "no_loader_stub")?;
     let stub_code = stub + STUB_REBASED..stub + STUB_CODE;
 
     Ok(match packed.in_memory {
@@ -359,10 +329,10 @@ fn copy_program(
                 .get_mut(program.clone())
                 .zip(original.get(program.clone()))
                 .map(|(to, from)| to.copy_from_slice(from));
-            need(copied, "the packed data is shorter than the program")?;
+            need(copied, "packed_data_short")?;
             Ok(true)
         }
-        (false, None) => Err(Refusal("the stub had not finished unpacking")),
+        (false, None) => Err(Refusal("stub_unfinished")),
     }
 }
 
@@ -396,14 +366,14 @@ fn rebase_program(
         value.wrapping_add(delta)
     });
     if delta != 0 && rebased.is_none() {
-        report.partly_failed(Part::Relocations, "pointers still for the file's base");
+        report.partly_failed(Part::Relocations, "file_base_pointers");
     }
 
     let copied = restored
         .get_mut(program.clone())
         .zip(moved.get(program.clone()))
         .map(|(to, from)| to.copy_from_slice(from));
-    need(copied, "the rebased program does not fit the image")?;
+    need(copied, "rebased_over_image")?;
     Ok(())
 }
 
@@ -787,7 +757,7 @@ impl PackedImage {
                 &(start..bounds.code_end),
                 &(iat..next),
             );
-            (starts.contains(&iat) && !stored).then_some(iat) // no store of the program's lands there: constants
+            (starts.contains(&iat) && !stored).then_some(iat)
         });
 
         let hints = SectionHints {
@@ -862,7 +832,7 @@ fn decode_stream(decoder: &[u8], stream: &[u8], size: usize) -> Option<Vec<u8>> 
             COMPRESSORS
                 .iter()
                 .filter_map(|codec| codec.decode(stream, size)),
-        ), // decoder without a signature: exactly one codec may fit
+        ),
     }
 }
 
@@ -1230,7 +1200,7 @@ fn restore_exports(restored: &mut [u8], model: &PeModel, end: usize) -> Restorat
     });
 
     match rebuilt {
-        Some(()) => Restoration::Inferred("put back where the linker's layout has it"),
+        Some(()) => Restoration::Inferred("linker_place"),
         None => Restoration::Failed,
     }
 }

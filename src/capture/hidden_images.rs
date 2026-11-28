@@ -400,7 +400,6 @@ fn is_file_layout(header: &[u8], model: &PeModel) -> bool {
     })
 }
 
-// a mapped image holds nothing between SizeOfHeaders and its first section
 fn raw_data_before_sections(
     header: &[u8],
     headers_end: usize,

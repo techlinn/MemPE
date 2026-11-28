@@ -18,7 +18,7 @@ use crate::{AppError, AppResult};
 const MEMPE_IMPORT_CHARACTERISTICS: u32 =
     IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA;
 
-// None: no room in the headers; Some: the directories it cleared
+// None: no header room
 pub(super) fn append_import_section(
     output: &mut Vec<u8>,
     model: &PeModel,
@@ -45,8 +45,6 @@ pub(super) fn append_import_section(
         return Ok(None);
     }
 
-    // the loader reads only the declared headers: bytes past them that nothing points at are free,
-    // a removed section's header included
     if model.header_bytes_in_use(output, &slot, Some(BOUND_IMPORT_DIRECTORY)) {
         return Ok(None);
     }

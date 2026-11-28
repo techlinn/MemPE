@@ -66,9 +66,7 @@ pub(crate) fn restore_exception_directory(
     }
 }
 
-// a protector that points the directory at its own copy (the program's entries, reordered, plus its own) and leaves
-// the linker's table where it was: that table is the longest run of entries all found in the copy, or, while the
-// copy is still compressed, the longest sorted run of functions in code
+// protectors point the directory at their own reordered copy
 pub(crate) fn restore_kept_exception_table(restored: &mut [u8], model: &PeModel) -> Restoration {
     if model.directory(restored, EXCEPTION_DIRECTORY).is_none() {
         return Restoration::Absent;
@@ -82,7 +80,6 @@ pub(crate) fn restore_kept_exception_table(restored: &mut [u8], model: &PeModel)
     point_at(restored, model, original, functions)
 }
 
-// only a table kept outside the directory's that the directory's copy lists in full proves it is a copy
 pub(crate) fn point_at_kept_exception_table(
     restored: &mut [u8],
     model: &PeModel,
@@ -147,7 +144,6 @@ fn kept_table(restored: &[u8], model: &PeModel) -> Option<(usize, usize)> {
     .map(|start| (start, longest))
 }
 
-// the linker's table by its shape alone: functions in ascending order, each starting and ending in code
 fn sorted_table(bytes: &[u8], model: &PeModel) -> Option<(usize, usize)> {
     let code: Vec<Range<usize>> = model
         .sections

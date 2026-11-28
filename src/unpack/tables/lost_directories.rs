@@ -26,10 +26,10 @@ const LOAD_CONFIG_THROUGH_HANDLERS: u32 = 0x48; // the size is gone, this much i
 const COOKIE_COMPLEMENT_DISTANCES: [usize; 2] = [4, 0x40]; // older crts, then the cache line aligned pair
 const MIN_COOKIE_READS: usize = 2;
 const RANDOM_BITS: std::ops::RangeInclusive<u32> = 4..=28; // a cookie is random, 1 and its complement are not
-pub(super) const FOUND_BY_SEARCH: &str = "found by search";
-const SEVERAL_CANDIDATES: &str = "more than one place looks like it";
-const COOKIE_ESTIMATED: &str = "found by search, its size and cookie pointer are estimates";
-const COOKIE_GONE: &str = "found by search, its size is an estimate and its cookie pointer is gone";
+pub(super) const FOUND_BY_SEARCH: &str = "search";
+const SEVERAL_CANDIDATES: &str = "several_candidates";
+const COOKIE_ESTIMATED: &str = "search_size_cookie_estimated";
+const COOKIE_GONE: &str = "search_size_estimated_cookie_gone";
 
 struct LoadConfigScan<'a> {
     kind: PeKind,
@@ -200,7 +200,6 @@ fn handlers_in_order(bytes: &[u8], table: usize, count: u32, image: &Range<usize
     })
 }
 
-// its relocation goes with the directory, so the table may still hold the linked address
 fn find_wiped_load_config(
     bytes: &[u8],
     bases: [usize; 2],
@@ -264,7 +263,7 @@ fn find_security_cookie(bytes: &[u8], base: usize, image: &Range<usize>) -> Opti
 
         let (here, there) = (reads(at), reads(twin));
         match here.max(there) >= MIN_COOKIE_READS && here != there {
-            true => Some(if here > there { at } else { twin }), // every guarded function reads the cookie, one reads its complement
+            true => Some(if here > there { at } else { twin }), // guarded functions read the cookie
             false => None,
         }
     });
@@ -419,7 +418,6 @@ fn find_load_config(bytes: &[u8], scan: &LoadConfigScan<'_>) -> Search<usize> {
     }))
 }
 
-// only a hand written config sets the heap and timeout knobs; DependentLoadFlags comes from a linker switch
 fn tuning_fields_unset(bytes: &[u8], at: usize, cookie_offset: usize, width: usize) -> bool {
     let edit_list = cookie_offset - width;
     let dependent_load_flags = edit_list - LOAD_FLAGS_SIZE;

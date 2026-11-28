@@ -2,7 +2,6 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use super::emulator::Cpu;
 
-// no general-purpose instruction takes an xmm operand; string movsd has none
 pub(crate) fn is_sse(insn: &Instruction) -> bool {
     (0..insn.op_count()).any(|operand| {
         insn.op_kind(operand) == OpKind::Register && insn.op_register(operand).is_xmm()

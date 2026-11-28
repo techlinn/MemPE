@@ -31,9 +31,9 @@ const UNARY: [Mnemonic; 4] = [Mnemonic::Inc, Mnemonic::Dec, Mnemonic::Neg, Mnemo
 #[derive(Default)]
 pub(super) struct Simplified {
     pub(super) code: Vec<Instruction>,
-    pub(super) flags_dead: bool, // matched on registers and memory: themida's junk leaves other flags
+    pub(super) flags_dead: bool,
     pub(super) alternatives: Vec<Instruction>, // the lone instruction's equals, most likely first
-    pub(super) flag_free: Vec<Instruction>, // equal but for flags: for where no flag is read before all are set
+    pub(super) flag_free: Vec<Instruction>,
 }
 
 impl Simplified {
@@ -83,7 +83,7 @@ pub(super) fn simplify(
     let block = Block::new(probe, code)?;
     let found = block
         .exact(habits)
-        .or_else(|| block.flags_dead(habits)) // a pushed register is read back; flags of a stack adjustment never are
+        .or_else(|| block.flags_dead(habits))
         .or_else(|| block.allocation())?;
 
     let mut simplified = block.in_the_programs_own_form(found, habits);
@@ -91,7 +91,7 @@ pub(super) fn simplify(
         simplified.flag_free = block
             .matching(FlagsAfter::Dead, habits)
             .map(|looser| looser.alternatives)
-            .unwrap_or_default(); // themida's flags match one form, the program may have written another
+            .unwrap_or_default();
     }
     Some(simplified)
 }
@@ -148,11 +148,10 @@ impl<'a> Block<'a> {
             return Some(Simplified::kept(vec![compare]));
         }
 
-        self.matching(FlagsAfter::Live, habits) // equal forms all run the same: which one is the program's is a question of form
+        self.matching(FlagsAfter::Live, habits)
     }
 
-    // themida swaps instructions for ones no compiler writes, keeping only the flags the program reads;
-    // a form this program never uses gives way to an equal one it does
+    // themida swaps in forms no compiler writes
     fn in_the_programs_own_form(&self, found: Simplified, habits: &Habits) -> Simplified {
         let [only] = found.code[..] else {
             return found;
@@ -187,8 +186,6 @@ impl<'a> Block<'a> {
         }
     }
 
-    // themida keeps every flag the program reads, so when none of the block's flags match no later
-    // instruction reads them and any stand-in equal on registers and memory runs the same
     fn flags_dead(&self, habits: &Habits) -> Option<Simplified> {
         let probe = self.probe;
         let live = |candidate: &Instruction| {
@@ -210,7 +207,7 @@ impl<'a> Block<'a> {
             .filter_map(|flags| self.matching(flags, habits));
         let found = tiers.next()?;
         let equals = match (found.code.len(), tiers.next()) {
-            (1, Some(looser)) => [found.alternatives, looser.alternatives].concat(), // dead flags: equal on the rest is enough
+            (1, Some(looser)) => [found.alternatives, looser.alternatives].concat(),
             _ => return Some(found.with_flags_dead()),
         };
         Simplified::choosing(equals).map(Simplified::with_flags_dead)
@@ -531,7 +528,6 @@ impl<'a> Candidates<'a> {
     }
 }
 
-// compilers set flags alone only with a compare; any other instruction they write for its result
 fn added(probe: &Probe<'_>, lone: &Instruction) -> bool {
     let code = std::slice::from_ref(lone);
     !FLAG_ONLY.contains(&lone.mnemonic())
@@ -558,7 +554,7 @@ pub(super) fn distinct(found: Vec<Instruction>) -> Vec<Instruction> {
 
 fn only(mut found: impl Iterator<Item = Instruction>) -> Option<Instruction> {
     let first = found.next()?;
-    found.all(|other| other == first).then_some(first) // two encodings fit: neither is proven
+    found.all(|other| other == first).then_some(first)
 }
 
 fn unshifted(insn: &Instruction, bits: u32, stack_offset: i64) -> Instruction {

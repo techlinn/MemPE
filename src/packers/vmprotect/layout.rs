@@ -30,7 +30,7 @@ pub(super) struct Layout {
     pub(super) sections: Vec<Range<usize>>,
     pub(super) stubs: Option<Range<usize>>, // by position and size: unconfirmed
     pub(super) undersized: Option<Range<usize>>, // same position, under the size bar
-    pub(super) vmp_marks: bool, // vmp's names, numbered names, section roles, or a push-and-call entry
+    pub(super) vmp_marks: bool,
     pub(super) runtime_data: bool,
 }
 
@@ -149,7 +149,7 @@ fn named(model: &PeModel, entry: usize) -> bool {
     packer_named(model.sections[entry].name())
 }
 
-// vmp names its three sections from one setting plus 0, 1 and 2 (detect it easy's collision rule)
+// die's collision rule: one name plus 0, 1, 2
 fn numbered(model: &PeModel, entry: usize) -> bool {
     let names: Option<Vec<&[u8]>> = (0..VM_SECTIONS)
         .map(|offset| {
@@ -174,7 +174,7 @@ fn numbered(model: &PeModel, entry: usize) -> bool {
     })
 }
 
-// vmp appends its vm code (empty on disk, read only), its vm state, then its loader with the entry
+// vm code, vm state, then the loader with the entry
 fn vm_sections(model: &PeModel, entry: usize) -> bool {
     let sections = &model.sections;
     let (Some(code), Some(state), Some(loader)) = (

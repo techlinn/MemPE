@@ -8,13 +8,12 @@ use super::reassembly::{
     Habits, Laid, Piece, Style, encode, lay_out, nops, pad_opening_push, retarget_all,
 };
 use super::{FUNCTION_ALIGNMENT, Functions, Packed, aligned_or_after_int3, jumps_into};
-use crate::unpack::counted;
 use crate::unpack::tables::{SectionKind, append, next_section_rva};
 use crate::unpack::x86::branches::{
     Branch, REL32_LEN, STATUS_RFLAGS, is_near_immediate, retarget, set_rel32_target,
 };
 use crate::unpack::x86::opcodes::{INT3, RET};
-use crate::unpack::x86::{Agreement, Probe, same_behaviour};
+use crate::unpack::x86::{Probe, same_behaviour};
 use crate::unpack::{PackerReport, Part};
 
 const MAX_REGIONS: usize = 4_096;
@@ -109,22 +108,17 @@ pub(super) fn apply(
     placed.extend(place_elsewhere(restored, packed, &moved));
 
     if unmutated.unexamined > 0 {
-        report.notes.push(format!(
-            "{} into themida's sections were not examined: only the first {MAX_REGIONS} are",
-            counted(unmutated.unexamined, "jump", "jumps"),
-        ));
+        report.fact("mutated_unexamined", unmutated.unexamined);
+        report.fact("mutated_examined_max", MAX_REGIONS);
     }
 
     let left = unmutated.trampolines.len().saturating_sub(placed.len());
     if left > 0 {
-        report.notes.push(format!(
-            "{} could not be rebuilt and proven to run the same, and still jump into themida's sections",
-            counted(left, "mutated region", "mutated regions"),
-        ));
+        report.fact("mutated_left", left);
     }
     if placed.is_empty() {
         if left > 0 {
-            report.failed_with(Part::MutatedCode, "no region could be rebuilt and proven");
+            report.failed_with(Part::MutatedCode, "none_proven");
         }
         return;
     }
@@ -133,21 +127,15 @@ pub(super) fn apply(
     let unproven: usize = placed.iter().map(|rewrite| rewrite.unproven).sum();
     let flags_dead: usize = placed.iter().map(|rewrite| rewrite.flags_dead).sum();
     if flags_dead > 0 {
-        report.notes.push(format!(
-            "{flags_dead} chunks matched on registers and memory only: themida's junk leaves other flags, which it does only where the program reads none, so each is the instruction form this program's own code uses most among those that run the same"
-        ));
+        report.fact("chunks_flags_unmatched", flags_dead);
     }
-    report.inferred(
-        Part::MutatedCode,
-        "rebuilt code that ran the same as themida's on test inputs",
-    );
+    report.inferred(Part::MutatedCode, "same_on_test_inputs");
     if left > 0 {
-        report.partly_failed(Part::MutatedCode, "regions that could not be proven");
+        report.partly_failed(Part::MutatedCode, "unproven_regions");
     }
-    report.notes.push(format!(
-        "{} rebuilt from {chunks} chunks of themida's mutated code; {unproven} of the chunks could not be proven to be one instruction and keep themida's own; where blocks sit after a jump or return is inferred",
-        counted(placed.len(), "mutated region", "mutated regions"),
-    ));
+    report.fact("mutated_rebuilt", placed.len());
+    report.fact("chunks", chunks);
+    report.fact("chunks_unproven", unproven);
 }
 
 fn found(
@@ -293,8 +281,6 @@ fn rewrite(
     Some(rewrite)
 }
 
-// where the compiler's code is known to end, its instructions filled the room exactly: of the
-// forms that run the same, the ones whose lengths fill it are the ones it wrote
 fn fitted(
     rewrite: &Rewrite,
     extent: Extent,
@@ -409,8 +395,6 @@ fn simplify_block(
     })
 }
 
-// whether every status flag is set again before any is read, from that instruction on through the
-// rebuilt blocks; a call or return ends the question: no calling convention passes status flags
 fn flags_set_after(body: &Body, pieces: &BTreeMap<u64, Piece>, start: u64, from: usize) -> bool {
     let mut block = start;
     let mut from = from;
@@ -439,7 +423,7 @@ fn flags_set_after(body: &Body, pieces: &BTreeMap<u64, Piece>, start: u64, from:
                 from = 0;
             }
             Some(End::Exit(exit)) => return exit.mnemonic() == Mnemonic::Ret,
-            _ => return false, // a conditional branch reads them; anything else is not followed
+            _ => return false,
         }
     }
     false
@@ -452,8 +436,7 @@ struct Reached {
     stretch: Simplified,
 }
 
-// themida can run several of the program's instructions through one block with no jump between
-// them: the block is then cut into stretches that each run as one instruction, fewest first
+// themida may run several instructions through one block
 fn segmented(probe: &Probe<'_>, code: &[Instruction], habits: &Habits) -> Option<Vec<Simplified>> {
     if let Some(whole) = simplify(probe, code, habits) {
         return Some(vec![whole]);
@@ -512,7 +495,7 @@ fn in_place(rewrite: &Rewrite, bits: u32, base: u64) -> Option<Vec<u8>> {
     match (continues, rewrite.exact) {
         (true, _) => bytes.extend(nops(rest)),
         (false, true) => bytes.resize(room, INT3),
-        (false, false) => {} // end not proven: what follows stays as it is
+        (false, false) => {}
     }
     Some(bytes)
 }
@@ -529,7 +512,7 @@ fn trimmed(rewrite: &Rewrite, bits: u32, base: u64) -> Option<(Vec<u8>, bool)> {
                 && last.near_branch_target() == end
         });
     if continues {
-        let jump = code.pop()?; // the jump back to the end is dropped: the code runs into it
+        let jump = code.pop()?;
         retarget_all(&mut code, jump.ip(), end);
     }
 
@@ -611,7 +594,6 @@ fn verified(restored: &[u8], patched: &mut [u8], packed: &Packed<'_>, rewrite: &
             bits,
             base + rewrite.site as u64,
             &private,
-            Agreement::Finished,
         );
 
     for range in touched {
@@ -626,7 +608,7 @@ fn verified(restored: &[u8], patched: &mut [u8], packed: &Packed<'_>, rewrite: &
 struct Extent {
     end: usize,
     exact: bool,
-    code_end: Option<usize>, // where the compiler's code stopped: padding or the unwind table's end
+    code_end: Option<usize>,
 }
 
 fn extent(
@@ -666,7 +648,6 @@ fn extent(
     }
 }
 
-// how far the code behind a jump into themida's sections can reach, and its code end if known
 pub(super) fn region(
     image: &[u8],
     site: usize,
@@ -678,7 +659,7 @@ pub(super) fn region(
     let padding = function
         .is_none()
         .then(|| padding_after(image, site))
-        .flatten(); // past the jmp lies themida's fill, read only when the unwind table gives no end
+        .flatten(); // themida's fill
     let bound = [function, next, padding]
         .into_iter()
         .flatten()
@@ -687,7 +668,7 @@ pub(super) fn region(
     let code_end = if [function, padding].contains(&Some(bound)) {
         Some(bound)
     } else if next == Some(bound) {
-        Some(padded_from(image, site + REL32_LEN, bound)) // themida fills only the code, not the padding before the next function
+        Some(padded_from(image, site + REL32_LEN, bound)) // themida fills code, not padding
     } else {
         None
     };

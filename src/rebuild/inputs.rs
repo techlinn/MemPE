@@ -11,7 +11,7 @@ pub(crate) struct RegionProtection {
 enum EntryOrigin {
     Manual,
     Observed,
-    HandedOver, // reached from the packer's code, not confirmed by windows calling it
+    HandedOver,
 }
 
 #[derive(Clone, Copy)]

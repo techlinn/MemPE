@@ -23,7 +23,6 @@ pub(super) const MAX_API_SET_BYTES: u64 = 1024 * 1024;
 pub(super) struct OverlayOutcome {
     pub(super) left: bool,
     pub(super) unchecked: bool,
-    pub(super) fresh_dropped: Option<AppError>,
 }
 
 pub(super) fn crt_api_sets() -> Vec<Vec<u8>> {
@@ -117,18 +116,7 @@ pub(super) fn with_overlay(
 
     let appended = match read_overlay(path) {
         Ok(None) => return (rebuilt, outcome),
-        Ok(Some(overlay)) => {
-            let fresh_error = rebuilt
-                .fresh
-                .as_mut()
-                .and_then(|fresh| rebuild::append_overlay(&mut fresh.bytes, &overlay).err());
-            if fresh_error.is_some() {
-                rebuilt.fresh = None;
-                outcome.fresh_dropped = fresh_error;
-            }
-
-            rebuild::append_overlay(&mut rebuilt.bytes, &overlay)
-        }
+        Ok(Some(overlay)) => rebuild::append_overlay(&mut rebuilt.bytes, &overlay),
         Err(error) => Err(error),
     };
 
@@ -137,7 +125,7 @@ pub(super) fn with_overlay(
             Ok(()) => report.restored(Part::Overlay),
             Err(error) => {
                 report.failed(Part::Overlay);
-                report.notes.push(format!("overlay not copied: {error}"));
+                report.fact("overlay_copy", format!("failed:{error}"));
             }
         }
     }
@@ -166,7 +154,7 @@ fn read_overlay(path: &Path) -> AppResult<Option<Vec<u8>>> {
     Ok((!overlay.is_empty()).then_some(overlay))
 }
 
-// zero padding up to the file alignment is no overlay, so one byte past it decides
+// zero padding to the file alignment is no overlay
 fn has_overlay(path: &Path) -> AppResult<bool> {
     let Some((file, start)) = open_overlay(path)? else {
         return Ok(false);

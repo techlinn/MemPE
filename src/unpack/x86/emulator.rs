@@ -154,7 +154,7 @@ pub(super) struct Cpu<'a> {
 struct Region {
     base: u64,
     bytes: Vec<u8>,
-    modelled: Option<Vec<bool>>, // thread blocks: a field nobody wrote stops the run
+    modelled: Option<Vec<bool>>,
 }
 
 impl Region {
@@ -328,20 +328,7 @@ enum Arguments {
     Small,    // small args end loops
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Agreement {
-    Every, // vmp junk
-    Finished,
-}
-
-impl Agreement {
-    fn arguments(self) -> &'static [Arguments] {
-        match self {
-            Agreement::Every => &[Arguments::Seeded, Arguments::Pointers],
-            Agreement::Finished => &[Arguments::Seeded, Arguments::Pointers, Arguments::Small],
-        }
-    }
-}
+const ARGUMENTS: [Arguments; 3] = [Arguments::Seeded, Arguments::Pointers, Arguments::Small];
 
 const SMALL_ARGUMENT: u64 = 0x40;
 const SMALL_SEED: u64 = 0x5EED;
@@ -428,10 +415,8 @@ pub(crate) fn same_behaviour(
     bits: u32,
     entry: u64,
     private: &Range<u64>,
-    agreement: Agreement,
 ) -> bool {
-    let observed: Option<Vec<(Behaviour, Behaviour)>> = agreement
-        .arguments()
+    let observed: Option<Vec<(Behaviour, Behaviour)>> = ARGUMENTS
         .iter()
         .map(|arguments| {
             Some((
@@ -448,7 +433,7 @@ pub(crate) fn same_behaviour(
     let conclusive = runs.iter().any(|(packed, _)| finished(packed));
     let alike = runs
         .iter()
-        .filter(|(packed, _)| matches!(agreement, Agreement::Every) || finished(packed))
+        .filter(|(packed, _)| finished(packed))
         .all(|(packed, clean)| packed == clean);
     conclusive && alike
 }
@@ -607,7 +592,6 @@ impl<'a> Cpu<'a> {
         self.pass_arguments(stack, |k| first + k * POINTER_BUFFER + POINTER_BUFFER / 2)
     }
 
-    // argument k: registers by number, then the stack slots above the return (x64 home area first)
     fn pass_arguments(&mut self, stack: u64, value: impl Fn(u64) -> u64) -> Option<()> {
         let ptr = u64::from(self.bits / 8);
         let regs = self.gpr_count() as u64;

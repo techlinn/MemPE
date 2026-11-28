@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use super::Packer;
 use crate::pe::bytes::{read_u16, read_u32, write_u32};
-use crate::pe::parse::{MACHINE_AMD64, MACHINE_I386, parse_disk_image, parse_memory_image};
+use crate::pe::parse::{MACHINE_AMD64, MACHINE_I386, parse_memory_image};
 use crate::pe::{
     BASERELOC_DIRECTORY, BOUND_IMPORT_DIRECTORY, DEBUG_DIRECTORY, DEBUG_ENTRY_SIZE,
     DEBUG_TYPE_OFFSET, EXPORT_DIRECTORY, FILE_CHARACTERISTICS_OFFSET, FILE_HEADER_SIZE,
@@ -12,18 +12,15 @@ use crate::pe::{
     RELOCS_STRIPPED, RESOURCE_DIRECTORY, Rva, SECTION_ALIGNMENT_OFFSET, SECTION_COUNT_OFFSET,
     SECTION_HEADER_SIZE, SECTION_RVA_OFFSET, SectionModel, TIMESTAMP_OFFSET,
 };
-use crate::unpack::codecs::lzma;
-use crate::unpack::codecs::nrv::{self, Variant};
 use crate::unpack::tables::{
     DEBUG_TYPE_CODEVIEW, Restoration, codeview_entry, export_forwarders, exports_intact,
     find_codeview_record, iat_filled, is_free, linker_export_layout, moved_export_directory, place,
-    read_c_string, relocate, relocation_blocks, relocations_intact, resource_leaf,
-    resources_intact, restored_or_cleared, unique, walk_resources,
+    read_c_string, relocation_blocks, relocations_intact, resource_leaf, resources_intact,
+    restored_or_cleared, unique, walk_resources,
 };
 use crate::unpack::{
-    FreshCopy, HeaderSource, ImportedFunction, InitialData, ModuleImports, Origin, PackerId,
-    PackerImports, PackerReport, Part, Refusal, Step, Unpacked, file_base, find_pattern, hex, need,
-    with_initial_data,
+    HeaderSource, ImportedFunction, ModuleImports, Origin, PackerId, PackerImports, PackerReport,
+    Part, Refusal, Step, Unpacked, find_pattern, hex, need,
 };
 
 const NAME: PackerId = PackerId::Upx;
@@ -63,20 +60,11 @@ const METHOD_OFFSET: usize = 6;
 const PE_FORMATS: [u8; 2] = [9, 36]; // win32/pe and win64/pe
 const CHECKSUM_START: usize = 4; // the checksum skips the magic
 const CHECKSUM_MODULO: u32 = 251;
-const UNCOMPRESSED_ADLER_OFFSET: usize = 8;
-const COMPRESSED_ADLER_OFFSET: usize = 12;
-const COMPRESSED_LENGTH_OFFSET: usize = 20;
-const FILTER_OFFSET: usize = 28;
 const METHOD_NRV2B: u8 = 2;
 const METHOD_NRV2D: u8 = 5;
 const METHOD_NRV2E: u8 = 8;
 const METHOD_LZMA: u8 = 14;
 const METHODS: [u8; 4] = [METHOD_NRV2B, METHOD_NRV2D, METHOD_NRV2E, METHOD_LZMA];
-const LZMA_HEADER: usize = 2; // upx's two property bytes
-const LZMA_LITERAL_CONTEXT_MASK: u8 = 0x0F;
-const LZMA_LITERAL_POSITION_SHIFT: u8 = 4;
-const LZMA_POSITION_MASK: u8 = 0x07;
-const ADLER_MODULO: u32 = 65_521;
 const GUARD_FUNCTION_COUNT_PE32: usize = 0x54; // inside the load config
 const GUARD_FUNCTION_COUNT_PE32_PLUS: usize = 0x88;
 const GUARD_CF_INSTRUMENTED: u32 = 0x100;
@@ -171,16 +159,11 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
             marked,
             version.clone(),
         ),
-        false => Err(Refusal("the stub had not finished unpacking")),
+        false => Err(Refusal("stub_unfinished")),
     };
 
     match outcome {
-        Ok(mut unpacked) => {
-            if let (Some(restored), Some(file)) = (unpacked.image.as_deref(), file) {
-                unpacked.fresh = fresh(bytes, restored, file, origin.base, image_start);
-            }
-            Some(unpacked)
-        }
+        Ok(unpacked) => Some(unpacked),
         Err(refusal) => stub
             .is_some_and(|stub| stub.recognised)
             .then(|| Unpacked::refused(NAME, version, refusal)),
@@ -227,20 +210,18 @@ fn restore(
         .into_iter()
         .flat_map(|_| scan_for_stored_headers(bytes, image_start));
 
-    let mut refusal = Refusal("no stored headers were found");
+    let mut refusal = Refusal("no_stored_headers");
     let candidates = from_pack_header
         .into_iter()
         .chain(after_import_list)
         .chain(scanned);
     for (tried, stored) in candidates.enumerate() {
         if tried == MAX_STORED_CANDIDATES {
-            return Err(Refusal(
-                "too many stored header candidates, and none of the first ones fits",
-            ));
+            return Err(Refusal("too_many_stored_headers"));
         }
 
         if !matches_running_image(bytes, stored.offset, image.model()) {
-            refusal = Refusal("stored headers were found, but none matches the running image");
+            refusal = Refusal("stored_headers_mismatch");
             continue;
         }
 
@@ -273,13 +254,10 @@ fn restore_from(
     let model = image.model();
     let mut restored = image.bytes().to_vec();
     let written = write_stored_headers(&mut restored, model.nt_offset, stored, image_start);
-    need(
-        written,
-        "the stored headers did not fit over the running ones",
-    )?;
+    need(written, "stored_headers_over_running")?;
 
     let parsed = parse_memory_image(&restored).ok();
-    let restored_model = need(parsed, "the stored headers do not parse")?.into_model();
+    let restored_model = need(parsed, "stored_headers_unparsed")?.into_model();
     let extra = read_extra_fields(
         &restored,
         &restored_model,
@@ -288,10 +266,7 @@ fn restore_from(
         stub_list,
         names,
     );
-    let extra = need(
-        extra,
-        "the extra fields after the stored headers do not match the stub",
-    )?;
+    let extra = need(extra, "extra_fields_mismatch")?;
 
     if !marked {
         let filled = extra
@@ -302,9 +277,7 @@ fn restore_from(
                 !modules.is_empty() && iat_filled(image.bytes(), &modules, model.kind, false)
             });
         if !filled {
-            return Err(Refusal(
-                "the stub left no completion mark and its import list is not all resolved",
-            ));
+            return Err(Refusal("no_completion_mark"));
         }
     }
 
@@ -312,7 +285,7 @@ fn restore_from(
     report.restored(Part::Headers);
 
     let entry = read_u32(&restored, restored_model.entry_point_offset).ok();
-    if need(entry, "the stored entry point cannot be read")? != 0 {
+    if need(entry, "stored_entry_unreadable")? != 0 {
         report.restored(Part::EntryPoint);
     }
 
@@ -336,7 +309,7 @@ fn restore_from(
         report.lost(Part::GuardFlags);
     }
 
-    Unpacked::restored(restored, report, Some(imports), None)
+    Unpacked::restored(restored, report, Some(imports))
 }
 
 fn import_names(image: &PeImage<'_>, stub: Option<&Stub>, image_start: usize) -> Option<usize> {
@@ -370,10 +343,7 @@ fn restore_imports(
             PackerImports::Listed(modules)
         }
         None => {
-            report.failed_with(
-                Part::Imports,
-                "the packer's list was unreadable, so they come from the filled IAT",
-            );
+            report.failed_with(Part::Imports, "list_unreadable_used_iat");
             PackerImports::Unknown
         }
     }
@@ -504,24 +474,17 @@ fn parse_import_functions(bytes: &[u8], start: usize) -> Option<(Vec<ImportedFun
 }
 
 struct PackHeader {
-    offset: usize,
     version: Option<String>,
     uncompressed_length: usize,
 }
 
 fn find_pack_header(bytes: &[u8]) -> Option<PackHeader> {
-    pack_header_where(bytes, |header| {
-        header.starts_with(PACK_HEADER_MAGIC) && header_checks(header)
-    })
-}
-
-fn pack_header_where(bytes: &[u8], fits: impl Fn(&[u8]) -> bool) -> Option<PackHeader> {
     let window = bytes.get(..PACK_HEADER_WINDOW.min(bytes.len()))?;
     let at = unique(
         window
             .windows(PACK_HEADER_SIZE)
             .enumerate()
-            .filter(|(_, header)| fits(header))
+            .filter(|(_, header)| header.starts_with(PACK_HEADER_MAGIC) && header_checks(header))
             .map(|(at, _)| at),
     )?;
     pack_header_at(bytes, at)
@@ -558,123 +521,9 @@ fn pack_header_at(bytes: &[u8], magic: usize) -> Option<PackHeader> {
         .and_then(|text| std::str::from_utf8(text).ok())
         .map(str::to_owned);
     Some(PackHeader {
-        offset: magic,
         version,
         uncompressed_length,
     })
-}
-
-fn same_image(memory: &[u8], file: &[u8], disk: &PeModel) -> bool {
-    let Ok(running) = parse_memory_image(memory) else {
-        return false;
-    };
-    let running = running.model();
-    let field = |bytes: &[u8], offset: usize| read_u32(bytes, offset).ok();
-
-    running.kind == disk.kind
-        && running.image_size == disk.image_size
-        && running.sections.len() == disk.sections.len()
-        && field(memory, running.entry_point_offset) == field(file, disk.entry_point_offset)
-        && field(memory, running.nt_offset + TIMESTAMP_OFFSET)
-            == field(file, disk.nt_offset + TIMESTAMP_OFFSET)
-}
-
-fn fresh(
-    memory: &[u8],
-    restored: &[u8],
-    file: &[u8],
-    base: usize,
-    image_start: usize,
-) -> Option<FreshCopy> {
-    let header = find_pack_header(file).or_else(|| pack_header_where(file, header_checks))?; // magic wiped
-    let field = |offset| read_u32(file, header.offset + offset).ok();
-    let packed_length = field(COMPRESSED_LENGTH_OFFSET)? as usize;
-    let packed_adler = field(COMPRESSED_ADLER_OFFSET)?;
-
-    let disk = parse_disk_image(file).ok()?;
-    same_image(memory, file, disk.model()).then_some(())?;
-    let file_base = file_base(file, disk.model())?;
-    let after_header = header.offset + PACK_HEADER_SIZE; // small files: header precedes stream
-    let stream = disk
-        .model()
-        .sections
-        .iter()
-        .flat_map(|section| [section.raw_pointer as usize, after_header])
-        .filter_map(|start| file.get(start..start.checked_add(packed_length)?))
-        .find(|stream| adler32(stream) == packed_adler)?;
-
-    let size = header.uncompressed_length;
-    (image_start.checked_add(size)? <= memory.len()).then_some(())?; // in place unpack
-    let data = match *file.get(header.offset + METHOD_OFFSET)? {
-        METHOD_NRV2B => nrv::decompress(stream, size, Variant::B).ok(),
-        METHOD_NRV2D => nrv::decompress(stream, size, Variant::D).ok(),
-        METHOD_NRV2E => nrv::decompress(stream, size, Variant::E).ok(),
-        METHOD_LZMA => decompress_lzma(stream, size),
-        _ => None,
-    }?;
-    (adler32(&data) == field(UNCOMPRESSED_ADLER_OFFSET)?).then_some(())?;
-
-    let mut pristine = vec![0; image_start];
-    pristine.extend(data);
-
-    let model = parse_memory_image(restored).ok()?.into_model();
-    let stored = |value: usize, kind| match kind {
-        PeKind::Pe32 => (value as u32).swap_bytes() as usize,
-        PeKind::Pe32Plus => (value as u64).swap_bytes() as usize,
-    }; // big endian, first section relative
-    let decoded = relocate(&mut pristine, restored, &model, |value, kind| {
-        stored(value, kind)
-            .wrapping_add(image_start)
-            .wrapping_add(file_base)
-    });
-    (decoded.is_some() || relocations_stripped(restored, &model)).then_some(())?;
-
-    let mut filtered = Vec::new();
-    if *file.get(header.offset + FILTER_OFFSET)? != 0 {
-        let code_size = read_u32(restored, model.size_of_code_offset).ok()? as usize;
-        let code_base = read_u32(restored, model.base_of_code_offset).ok()? as usize;
-        filtered.push(code_base..code_base.saturating_add(code_size)); // filtered code not rebuilt
-    }
-
-    with_initial_data(
-        memory,
-        restored,
-        InitialData {
-            bytes: &pristine,
-            base: file_base,
-        },
-        base,
-        restored.len(),
-        &filtered,
-    )
-}
-
-fn decompress_lzma(stream: &[u8], size: usize) -> Option<Vec<u8>> {
-    let [positions, literals, ..] = *stream else {
-        return None;
-    };
-
-    let properties = lzma::Properties {
-        literal_context: literals & LZMA_LITERAL_CONTEXT_MASK,
-        literal_position: literals >> LZMA_LITERAL_POSITION_SHIFT,
-        position: positions & LZMA_POSITION_MASK,
-    };
-    lzma::decompress(stream.get(LZMA_HEADER..)?, &properties, size).ok()
-}
-
-fn adler32(bytes: &[u8]) -> u32 {
-    const BLOCK: usize = 5_552; // adler: most bytes before u32 overflow
-
-    let (mut low, mut high) = (1u32, 0u32);
-    for block in bytes.chunks(BLOCK) {
-        for byte in block {
-            low += u32::from(*byte);
-            high += low;
-        }
-        low %= ADLER_MODULO;
-        high %= ADLER_MODULO;
-    }
-    (high << 16) | low
 }
 
 fn headers_from_pack_header(
@@ -937,7 +786,7 @@ fn sixteen_bit_relocations(
     Some((entries, at))
 }
 
-// upx lays the relocations out right after the import data and its extra fields right after them
+// relocations follow the import data
 fn stream_end(bytes: &[u8], stream: &RelocationStream) -> Option<usize> {
     let (_, end) = walk_relocations(bytes, stream.start)?;
     sixteen_bit_relocations(bytes, end, stream.flags).map(|(_, end)| end)
@@ -1028,7 +877,7 @@ fn restore_exports(restored: &mut [u8], model: &PeModel, packed: &PeImage<'_>) -
         place(restored, destination, &block)?;
         model.set_directory(restored, EXPORT_DIRECTORY, destination, block.len())?;
         Some(match linker_order(restored, destination, block.len()) {
-            true => Restoration::Inferred("forwarder strings ordered as the linker lays them"),
+            true => Restoration::Inferred("linker_order"),
             false => Restoration::Restored,
         })
     });
@@ -1161,10 +1010,7 @@ fn restore_debug_directory(
         Some(()) if !rebuilt.is_empty() => {
             let _ = model.set_directory(restored, DEBUG_DIRECTORY, start, rebuilt.len());
             match codeview {
-                Some(_) => report.inferred(
-                    Part::DebugDirectory,
-                    "CodeView entry rebuilt from the only record in the image",
-                ),
+                Some(_) => report.inferred(Part::DebugDirectory, "only_codeview_record"),
                 None => report.restored(Part::DebugDirectory),
             }
         }

@@ -1,13 +1,11 @@
 use std::ops::Range;
 
 use crate::pe::exports::ExportIndex;
-use crate::unpack::StartAtEntry;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Process<'a> {
     pub(crate) exports: &'a ExportIndex,
     pub(crate) memory: &'a ProcessMemory<'a>,
-    pub(crate) start_at_entry: Option<&'a StartAtEntry>,
 }
 
 #[derive(Default)]

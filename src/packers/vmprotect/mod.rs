@@ -12,35 +12,32 @@ use self::wiped_tables::WipedTables;
 use crate::import_recovery::code_referenced_slots;
 use crate::packers::Packer;
 use crate::pe::bytes::{read_pointer, read_u32, write_u32};
-use crate::pe::exports::imported_dlls;
-use crate::pe::{PeImage, PeKind, PeModel};
+use crate::pe::exports::{exported_functions, imported_dlls};
+use crate::pe::{EXCEPTION_DIRECTORY, PeImage, PeKind, PeModel, RUNTIME_FUNCTION_SIZE};
 use crate::unpack::tables::{
-    SectionKind, append, drop_relocation_blocks, evacuate, keep_unwind_within, next_section_rva,
-    recover_directories, shed, table_references,
+    drop_relocation_blocks, evacuate, keep_unwind_within, recover_directories, shed,
+    table_references,
 };
-use crate::unpack::x86;
 use crate::unpack::x86::branches::{
     CALL_REL32, JUMP_REL32, REL32_LEN, instructions, is_near_immediate, rel32_target, relative,
-    set_rel32_target,
 };
 use crate::unpack::x86::compiler_entry::{compiler_entry, msvc_startup_slots};
 use crate::unpack::{
-    Origin, PackerFindings, PackerId, PackerImports, PackerReport, Part, Unpacked, counted,
-    from_copy_at_entry,
+    Origin, PackerFindings, PackerId, PackerImports, PackerReport, Part, Unpacked,
 };
 
 const NAME: PackerId = PackerId::VmProtect;
-const CLEANED_CODE_SECTION: &[u8; 8] = b".vmpcode";
 const MOVED_TABLES_SECTION: &[u8; 8] = b".vmptab\0";
 const IAT_SECTION: &[u8; 8] = b".vmpiat\0";
-const OWN_SECTIONS: [&[u8; 8]; 3] = [CLEANED_CODE_SECTION, MOVED_TABLES_SECTION, IAT_SECTION];
+const THUNK_SECTION: &[u8; 8] = b".vmpthk\0";
+const OWN_SECTIONS: [&[u8; 8]; 3] = [MOVED_TABLES_SECTION, IAT_SECTION, THUNK_SECTION];
 
 const TWO_BYTE_OPCODE: u8 = 0x0F;
 const JCC_REL32: RangeInclusive<u8> = 0x80..=0x8F; // second byte of 0f 8x
 const JCC_REL32_LEN: usize = 6;
 const JCC_OPERAND: usize = 2;
 
-const UNCONFIRMED: &str = "recognised by its sections, but no import stub, mutated function or bound import slot shows its loader ran, so it was left as it is";
+const UNCONFIRMED: &str = "loader_unconfirmed";
 
 fn original_code(image: &PeImage<'_>) -> Option<Vec<Range<usize>>> {
     Layout::of(image)
@@ -48,7 +45,7 @@ fn original_code(image: &PeImage<'_>) -> Option<Vec<Range<usize>>> {
         .map(|layout| layout.code)
 }
 
-// on disk vmp leaves junk in the program's own import slots; only its loader puts exports there
+// vmp leaves junk in the import slots on disk
 fn loader_bound(image: &PeImage<'_>, origin: &Origin<'_>, layout: &Layout) -> bool {
     let kind = image.model().kind;
 
@@ -59,6 +56,27 @@ fn loader_bound(image: &PeImage<'_>, origin: &Origin<'_>, layout: &Layout) -> bo
         .any(|value| origin.exports.resolve(value).is_some())
 }
 
+fn named_code(image: &PeImage<'_>, layout: &Layout, base: usize) -> Vec<usize> {
+    let bytes = image.bytes();
+    let entry = read_u32(bytes, image.model().entry_point_offset)
+        .ok()
+        .map(|entry| entry as usize);
+    let startup = compiler_entry(bytes, image.model(), &layout.code, base);
+    let functions = image
+        .directory(EXCEPTION_DIRECTORY)
+        .into_iter()
+        .flat_map(|table| table.range().step_by(RUNTIME_FUNCTION_SIZE))
+        .filter_map(|at| read_u32(bytes, at).ok())
+        .map(|begin| begin as usize);
+
+    entry
+        .into_iter()
+        .chain(startup)
+        .chain(functions)
+        .chain(exported_functions(image))
+        .collect()
+}
+
 fn recognised(image: &PeImage<'_>) -> bool {
     Layout::of(image).is_some_and(|layout| layout.vmp_marks || layout.runtime_data)
 }
@@ -67,25 +85,29 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     let model = image.model();
     let layout = Layout::of(image)?;
     let bits = model.kind.bits();
-    let base = origin.base as u64;
 
     let mut report = PackerReport::new(NAME, None);
     let mut restored = image.bytes().to_vec();
     let payload = demutation::Payload::new(image.bytes(), origin, bits, layout.payload());
 
-    let demutated = restore_mutated(image, &mut restored, &layout.code, &payload, base);
-    let code: Vec<Range<usize>> = layout
-        .code
-        .iter()
-        .cloned()
-        .chain(demutated.code.clone())
-        .collect();
+    let named = named_code(image, &layout, origin.base);
+    let cleaned = demutation::clean_in_place(&mut restored, &layout.code, &payload, &named);
+    let code: Vec<Range<usize>> = layout.code.iter().chain(&cleaned.code).cloned().collect();
     let linked = imported_dlls(image);
-    let mut found = imports::resolve(&restored, bits, &layout, &code, &payload, origin, linked);
+    let mut found = imports::resolve(
+        &restored,
+        &layout,
+        &code,
+        &cleaned.code,
+        &payload,
+        origin,
+        linked,
+    );
 
     let stubs_confirmed = !found.resolved.is_empty(); // a branch into them reached an export
-    let confirmed = stubs_confirmed
-        || (layout.vmp_marks && (demutated.written > 0 || loader_bound(image, origin, &layout)));
+    let mutated = !cleaned.functions.is_empty();
+    let confirmed =
+        stubs_confirmed || (layout.vmp_marks && (mutated || loader_bound(image, origin, &layout)));
     if !confirmed {
         return layout.vmp_marks.then(|| {
             let mut detected = Unpacked::detected_only(NAME, None, UNCONFIRMED);
@@ -94,15 +116,22 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         });
     }
 
-    demutated.describe(&mut report);
+    describe_mutated(&cleaned, &mut report);
     let x64 = model.kind == PeKind::Pe32Plus;
     let msvc = compiler_entry(&restored, model, &layout.code, origin.base)
         .is_some_and(|entry| !msvc_startup_slots(&restored, entry, x64, origin.base).is_empty());
-    let entries = found.vm_entries.iter().chain(&demutated.relocated.rejected);
+    let entries = found.vm_entries.iter().chain(&cleaned.machine_entries);
     found.virtualized =
         imports::virtualized_calls(&restored, bits, &layout, origin, &found, entries);
-    let rebuilt = imports::rebuild(&mut restored, model, &found, msvc, origin);
-    describe_imports(&mut report, &found, rebuilt.is_some());
+    let rebuilt = imports::rebuild(
+        &mut restored,
+        model,
+        &found,
+        msvc,
+        origin,
+        &cleaned.landings,
+    );
+    describe_imports(&mut report, &found, rebuilt.as_ref());
 
     recover_directories(
         &mut restored,
@@ -112,7 +141,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         &origin.writable_sections(model),
         &mut report,
     );
-    let unwind = drop_vm_unwind(&mut restored, model, &layout, &mut report);
+    let unwind = drop_vm_unwind(&mut restored, model, &code, &mut report);
     WipedTables {
         model,
         layout: &layout,
@@ -121,16 +150,20 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     .restore(&mut restored, &mut report);
     restore_entry(&mut restored, model, &layout, origin.base, &mut report);
 
-    let emptied = drop_sections(
-        &mut restored,
-        model,
-        &layout,
-        origin.base,
-        &code,
-        &mut report,
-    );
+    if mutated {
+        report.fact("sections_kept", "mutated_code");
+    }
+    let emptied = !mutated
+        && drop_sections(
+            &mut restored,
+            model,
+            &layout,
+            origin.base,
+            &code,
+            &mut report,
+        );
     if !emptied && unwind > 0 {
-        report.lost_with(Part::Unwind, "for the packer's own code, which is kept");
+        report.lost_with(Part::Unwind, "packer_code_kept");
     }
 
     let moved_behind = model
@@ -141,223 +174,108 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         report.lost(Part::SectionTable); // vmp re-adds .rsrc and .reloc behind its own sections
     }
     if found.unresolved.enters_packer_code() {
-        report.lost_with(
-            Part::VirtualizedCode,
-            "the program still enters the packer's code",
-        );
+        report.lost_with(Part::VirtualizedCode, "still_entered");
     }
 
-    let fresh = from_copy_at_entry(
-        image.bytes(),
-        &restored,
-        origin,
-        layout.payload(),
-        &mut report,
-    ); // packed sections exist only after vmp's loader ran
     Some(Unpacked {
         image: Some(restored),
         findings: PackerFindings {
             report,
-            imports: rebuilt.unwrap_or(PackerImports::Unknown),
+            imports: rebuilt.map_or(PackerImports::Unknown, |rebuilt| rebuilt.imports),
             packer_ranges: match emptied {
                 true => Vec::new(),
-                false => vec![layout.block.clone()],
+                false => without(&layout.block, &cleaned.code),
             },
         },
-        fresh,
     })
 }
 
-#[derive(Default)]
-struct Demutated {
-    relocated: demutation::Relocated,
-    written: usize,
-    code: Option<Range<usize>>,
-}
+fn describe_mutated(cleaned: &demutation::Cleaned, report: &mut PackerReport) {
+    if cleaned.functions.is_empty() {
+        return;
+    }
 
-impl Demutated {
-    fn describe(&self, report: &mut PackerReport) {
-        let demutation::Relocated {
-            moved,
-            rejected,
-            unencodable,
-            truncated,
-            ..
-        } = &self.relocated;
-        let cleaned = moved.len();
-
-        if cleaned > 0 {
-            report.notes.push(match self.code {
-                Some(_) => format!(
-                    "{cleaned} mutated functions cleaned into .vmpcode, {} of them matched vmp's copy on every emulated test run and are aimed at from the original code",
-                    self.written
-                ),
-                None => format!(
-                    "{cleaned} mutated functions cleaned, but there was no room to add .vmpcode for them"
-                ),
-            });
-        }
-        if !rejected.is_empty() {
-            report.notes.push(format!(
-                "{} jumps into vmp's code left as they are: what they reach did not decode whole, ends in an indirect jump, or cleans to under {} instructions",
-                rejected.len(),
-                demutation::MIN_REAL_INSNS
-            ));
-        }
-        if *unencodable > 0 {
-            report.notes.push(format!(
-                "{unencodable} cleaned functions could not be encoded again"
-            ));
-        }
-        if *truncated {
-            report.notes.push(format!(
-                "only the first {} jump targets in vmp's code were read",
-                demutation::MAX_TARGETS
-            ));
-        }
-
-        let uncleaned = !rejected.is_empty() || *unencodable > 0 || *truncated;
-        if uncleaned {
-            report.lost_with(
-                Part::MutatedCode,
-                "some jumps into the packer's code could not be cleaned",
-            );
-        } else if self.written < cleaned {
-            report.lost_with(Part::MutatedCode, "could not be written back");
-        }
+    report.restored_with(Part::MutatedCode, "in_place");
+    report.fact("mutated_functions", cleaned.functions.len());
+    report.fact("junk_removed", cleaned.junk);
+    report.fact("substitutions_restored", cleaned.restored);
+    report.fact("rets_inlined", cleaned.rets_inlined);
+    if !cleaned.machine_entries.is_empty() {
+        report.fact("vm_entries_from_code", cleaned.machine_entries.len());
+    }
+    if cleaned.not_compiled > 0 {
+        report.fact("entries_not_compiled", cleaned.not_compiled);
+    }
+    if cleaned.capped > 0 {
+        report.fact("functions_capped", cleaned.capped);
+    }
+    if cleaned.truncated {
+        report.fact("jump_targets_read_max", demutation::MAX_TARGETS);
     }
 }
 
-fn restore_mutated(
-    image: &PeImage<'_>,
-    restored: &mut Vec<u8>,
-    code: &[Range<usize>],
-    payload: &demutation::Payload<'_>,
-    base: u64,
-) -> Demutated {
-    let model = image.model();
-    let bits = model.kind.bits();
-    let Some(at) = next_section_rva(restored, model) else {
-        return Demutated::default();
-    };
-
-    let relocated =
-        demutation::reencode(image.bytes(), base, bits, code, payload, base + at as u64);
-    let placed = !relocated.code.is_empty()
-        && append(
-            restored,
-            model,
-            CLEANED_CODE_SECTION,
-            SectionKind::Code,
-            &relocated.code,
-        ) == Some(at);
-    if !placed {
-        return Demutated {
-            relocated,
-            ..Demutated::default()
-        };
-    }
-
-    let written = relocated
-        .moved
+fn without(block: &Range<usize>, code: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut left = Vec::new();
+    let mut at = block.start;
+    for range in code
         .iter()
-        .filter(|moved| aim_at_clean_copy(image.bytes(), restored, moved, base, bits))
-        .count();
-    let code = Some(at..at + relocated.code.len());
-    Demutated {
-        relocated,
-        written,
-        code,
+        .filter(|range| range.start < block.end && block.start < range.end)
+    {
+        if range.start > at {
+            left.push(at..range.start);
+        }
+        at = at.max(range.end);
     }
+    if at < block.end {
+        left.push(at..block.end);
+    }
+    left
 }
 
-fn aim_at_clean_copy(
-    captured: &[u8],
-    restored: &mut [u8],
-    moved: &demutation::Moved,
-    base: u64,
-    bits: u32,
-) -> bool {
-    let jump = moved.site + 1..moved.site + REL32_LEN;
-    let Some(original) = restored.get(jump.clone()).map(<[u8]>::to_vec) else {
-        return false;
-    };
-    let aimed = usize::try_from(moved.entry.wrapping_sub(base))
-        .ok()
-        .and_then(|entry| set_rel32_target(restored, moved.site, entry));
-    if aimed.is_none() {
-        return false;
-    }
-
-    let site = base + moved.site as u64;
-    let same = x86::same_behaviour(
-        captured,
-        restored,
-        base,
-        bits,
-        site,
-        &(0..0),
-        x86::Agreement::Every,
-    );
-    if !same {
-        restored[jump].copy_from_slice(&original);
-    }
-    same
-}
-
-fn describe_imports(report: &mut PackerReport, found: &imports::Found, rebuilt: bool) {
-    match (found.resolved.is_empty(), found.sites, rebuilt) {
+fn describe_imports(
+    report: &mut PackerReport,
+    found: &imports::Found,
+    rebuilt: Option<&imports::Rebuilt>,
+) {
+    match (found.resolved.is_empty(), found.sites, rebuilt.is_some()) {
         (false, _, true) => report.restored(Part::Imports),
-        (false, _, false) => report.failed_with(Part::Imports, "no room for a rebuilt table"),
-        (true, 0, _) => report.failed_with(
-            Part::Imports,
-            "no call into the packer's stub section was found",
-        ),
-        (true, _, _) => report.failed_with(
-            Part::Imports,
-            "calls into the packer's stub section were found, but none resolved",
-        ),
+        (false, _, false) => report.failed_with(Part::Imports, "no_room"),
+        (true, 0, _) => report.failed_with(Part::Imports, "no_stub_calls"),
+        (true, _, _) => report.failed_with(Part::Imports, "none_resolved"),
     }
 
     let resolved = found.resolved.len();
     if found.placed_by_branches > 0 {
-        report.notes.push(format!(
-            "{} tail jumps with a nop in front placed where no branch lands on the byte they cover (inferred: their stub never returns)",
-            found.placed_by_branches
-        ));
+        report.fact("tail_jumps_placed", found.placed_by_branches);
+    }
+    if let Some(rebuilt) = rebuilt.filter(|rebuilt| rebuilt.thunked > 0) {
+        report.fact("import_thunks", rebuilt.thunked);
+    }
+    if let Some(rebuilt) = rebuilt.filter(|rebuilt| rebuilt.stranded > 0) {
+        report.partly_failed(Part::Imports, "no_thunk_room");
+        report.fact("sites_left_no_thunk_room", rebuilt.stranded);
     }
     if !found.virtualized.is_empty() {
-        report.notes.push(format!(
-            "{} imports only virtualized code calls were added to the table; those calls stay inside the virtual machine",
-            found.virtualized.len()
-        ));
+        report.fact("imports_vm_only", found.virtualized.len());
     }
-    let left = found.unresolved.describe();
     if found.unresolved.total() > 0 {
-        report.partly_failed(Part::VmCalls, "see the notes for why");
+        report.partly_failed(Part::VmCalls, "sites_left");
     }
-    if resolved > 0 || !left.is_empty() {
-        report.notes.push(format!(
-            "{resolved} import call sites rebuilt; left as they are: {}",
-            match left.is_empty() {
-                true => "none".to_string(),
-                false => left.join(", "),
-            }
-        ));
+    if resolved > 0 || !found.unresolved.is_empty() {
+        report.fact("sites_rebuilt", resolved);
+        found.unresolved.describe(report);
     }
 }
 
 fn drop_vm_unwind(
     restored: &mut [u8],
     model: &PeModel,
-    layout: &Layout,
+    code: &[Range<usize>],
     report: &mut PackerReport,
 ) -> usize {
-    let dropped = keep_unwind_within(restored, model, &layout.code).unwrap_or(0);
+    let dropped = keep_unwind_within(restored, model, code).unwrap_or(0);
     if dropped > 0 {
-        report.notes.push(format!(
-            "{dropped} exception-table entries outside the program's code dropped"
-        ));
+        report.fact("unwind_entries_dropped", dropped);
     }
     dropped
 }
@@ -370,7 +288,7 @@ fn restore_entry(
     report: &mut PackerReport,
 ) {
     let Some(entry) = compiler_entry(restored, model, &layout.code, base) else {
-        report.failed_with(Part::EntryPoint, "no known compiler entry found");
+        report.failed_with(Part::EntryPoint, "no_compiler_entry");
         return;
     };
 
@@ -378,11 +296,8 @@ fn restore_entry(
         .ok()
         .and_then(|entry| write_u32(restored, model.entry_point_offset, entry).ok());
     match written {
-        Some(()) => report.inferred(
-            Part::EntryPoint,
-            "recognised from the compiler's startup code",
-        ),
-        None => report.failed_with(Part::EntryPoint, "the entry found does not fit the header"),
+        Some(()) => report.inferred(Part::EntryPoint, "compiler_startup"),
+        None => report.failed_with(Part::EntryPoint, "entry_over_field"),
     }
 }
 
@@ -446,18 +361,14 @@ impl Reach {
             && self.tables == 0
     }
 
-    fn describe(&self) -> String {
-        let entry = match self.entry {
-            true => "the entry point, ",
-            false => "",
-        };
-        format!(
-            "vmp's sections kept: {entry}{}, {}, {} and {} still lead into them",
-            counted(self.branches, "branch displacement", "branch displacements"),
-            counted(self.operands, "decoded operand", "decoded operands"),
-            counted(self.pointers, "stored pointer", "stored pointers"),
-            counted(self.tables, "table pointer", "table pointers"),
-        )
+    fn describe(&self, report: &mut PackerReport) {
+        if self.entry {
+            report.fact("reach_entry", 1);
+        }
+        report.fact("reach_branches", self.branches);
+        report.fact("reach_operands", self.operands);
+        report.fact("reach_pointers", self.pointers);
+        report.fact("reach_tables", self.tables);
     }
 }
 
@@ -473,7 +384,7 @@ fn branches_into(bytes: &[u8], range: &Range<usize>, block: &Range<usize>) -> us
 
     range
         .clone()
-        .filter(|at| target(*at).is_some_and(|target| block.contains(&target))) // every byte: a decoder can lose step
+        .filter(|at| target(*at).is_some_and(|target| block.contains(&target)))
         .count()
 }
 
@@ -546,17 +457,14 @@ fn drop_sections(
         &layout.block,
         MOVED_TABLES_SECTION,
     ) {
-        report.failed_with(
-            Part::PackerSections,
-            "a table they hold had nowhere to move to",
-        );
+        report.failed_with(Part::PackerSections, "table_unmovable");
         return false;
     }
 
     let reach = Reach::of(restored, model, layout, base, code);
     if !reach.is_empty() {
-        report.failed_with(Part::PackerSections, "code or data still leads into them");
-        report.notes.push(reach.describe());
+        report.failed_with(Part::PackerSections, "still_reached");
+        reach.describe(report);
         return false;
     }
 
@@ -565,22 +473,13 @@ fn drop_sections(
         if kept == 0 {
             report.lost(Part::Relocations);
         }
-        report.notes.push(match kept {
-            0 => format!(
-                "{dropped} relocation blocks dropped with vmp's sections, all for its own pages; the table lists none for the program"
-            ),
-            kept => format!(
-                "{dropped} relocation blocks for vmp's own pages dropped, {kept} of the program's kept"
-            ),
-        });
+        report.fact("reloc_blocks_dropped", dropped);
+        report.fact("reloc_blocks_kept", kept);
     }
 
     let dropped = shed(restored, model, &layout.sections);
     if dropped > 0 {
-        report.notes.push(format!(
-            "{} KiB of vmp's own sections dropped from the file, their pages left mapped and empty",
-            dropped / 1024
-        ));
+        report.fact("sections_dropped_kib", dropped / 1024);
     }
     true
 }

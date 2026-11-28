@@ -25,7 +25,7 @@ const BITMAP_HEIGHT_OFFSET: usize = 8; // height counts the mask too
 const BITMAP_PLANES_OFFSET: usize = 12;
 const BITMAP_BITS_OFFSET: usize = 14;
 const FULL_ICON_SIZE: u32 = 256; // stored as 0 in a one byte field
-const PAIRED_IN_ORDER: &str = "entries paired with the unlisted icons in id order";
+const PAIRED_IN_ORDER: &str = "paired_by_id_order";
 
 pub(crate) fn repair_icon_groups(
     restored: &mut [u8],

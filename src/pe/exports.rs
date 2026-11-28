@@ -46,7 +46,7 @@ struct Exported {
 struct ForwardedExport {
     source: ExportSymbol,
     target: String,
-    kind: Option<PeKind>, // none: a contract file, not a loaded image
+    kind: Option<PeKind>,
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -648,7 +648,7 @@ fn module_name(bytes: &[u8], header: &ExportHeader, loaded_name: Option<&str>) -
     match (embedded, loaded_name.map(normalize_module)) {
         (Some(embedded), Some(loaded)) if embedded.eq_ignore_ascii_case(&loaded) => Some(embedded),
         (_, Some(loaded)) => Some(loaded),
-        (embedded, None) => embedded, // nameless: no import can refer to it
+        (embedded, None) => embedded,
     }
 }
 
@@ -665,6 +665,18 @@ pub(crate) fn export_rva(bytes: &[u8], name: &str) -> Option<usize> {
 
     let function = table_entry(bytes, header.functions_rva, slot)?;
     (!header.forwards(function)).then_some(function as usize)
+}
+
+pub(crate) fn exported_functions(image: &PeImage<'_>) -> Vec<usize> {
+    let Some(header) = export_header(image) else {
+        return Vec::new();
+    };
+
+    (0..header.function_count)
+        .filter_map(|slot| table_entry(image.bytes(), header.functions_rva, slot))
+        .filter(|function| *function != 0 && !header.forwards(*function))
+        .map(|function| function as usize)
+        .collect()
 }
 
 fn export_directory(image: &PeImage<'_>) -> Option<(u32, u32)> {
@@ -726,7 +738,6 @@ fn name_entry(bytes: &[u8], header: &ExportHeader, index: usize) -> Option<(u32,
 fn export_names(bytes: &[u8], header: &ExportHeader) -> Option<HashMap<usize, Vec<String>>> {
     let mut names = HashMap::<usize, Vec<String>>::new();
     for index in 0..header.name_count {
-        // table leaves the image: count not trustworthy
         let (name_rva, slot) = name_entry(bytes, header, index)?;
 
         if slot >= header.function_count {
@@ -741,7 +752,6 @@ fn export_names(bytes: &[u8], header: &ExportHeader) -> Option<HashMap<usize, Ve
     Some(names)
 }
 
-// the dlls the loader mapped for the image's own import table, lower case
 pub(crate) fn imported_dlls(image: &PeImage<'_>) -> HashSet<String> {
     let bytes = image.bytes();
 

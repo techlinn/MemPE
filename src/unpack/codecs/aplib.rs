@@ -25,7 +25,6 @@ pub(crate) fn decompress_exact(bits: impl Bits, size: usize, variant: Variant) -
     }
 }
 
-// size is a limit: the end marker may come sooner
 pub(crate) fn decompress(mut bits: impl Bits, size: usize, variant: Variant) -> Decoded<Vec<u8>> {
     let mut output = output_buffer(size)?;
     let mut last_offset = 0u32;

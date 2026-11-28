@@ -74,7 +74,6 @@ impl ClearedDirectories {
     }
 }
 
-// unlike PeModel::directory, keeps an entry with only one field set
 fn directory_entry(output: &[u8], model: &PeModel, index: usize) -> AppResult<Option<(u32, u32)>> {
     let Some(offset) = model.directory_offset(index) else {
         return Ok(None);

@@ -9,11 +9,10 @@ use crate::pe::{
 };
 
 const MAX_TLS_CALLBACKS: usize = 4_096;
-const BY_TEMPLATE: &str = "found by its template";
-const BY_SHAPE: &str =
-    "found by its template size and fields, the copy's pointers being the packer's own";
-const LINKER_PLACE: &str = "put back where the linker's layout has it";
-const BORLAND_PLACE: &str = "put back where borland's linker has it";
+const BY_TEMPLATE: &str = "template";
+const BY_SHAPE: &str = "template_size_fields";
+const LINKER_PLACE: &str = "linker_place";
+const BORLAND_PLACE: &str = "borland_place";
 
 fn directory_length(kind: PeKind) -> usize {
     match kind {
@@ -160,7 +159,6 @@ fn find_tls_by_template(
     }))
 }
 
-// a packer that moves the template keeps its size, zero fill and characteristics
 fn find_tls_by_shape(
     bytes: &[u8],
     copy: usize,

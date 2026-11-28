@@ -9,8 +9,7 @@ const MAX_COPIED: usize = 32; // the few instructions a hook's jump overwrote
 const TRAMPOLINE_WINDOW: [usize; 3] = [64, 32, 16];
 const MAX_HOPS: usize = 4;
 
-// windows' own a-and-w resource lookups are their ex forms with the type and name swapped and the
-// neutral language (MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL) is 0); a wrapper may call either
+// the a and w resource lookups are their ex forms
 const SAME_AS: &[(&str, [Argument; 4], &str)] = &[
     (
         "FindResourceExA",
@@ -34,8 +33,6 @@ const SAME_AS: &[(&str, [Argument; 4], &str)] = &[
     ),
 ];
 
-// the import a wrapper stands for: the api it calls when it hands the caller's arguments on as they
-// came, or the api that call is known to be the same as; any other rearrangement is not named
 pub(crate) fn wrapped_import(
     exports: &ExportIndex,
     memory: &ProcessMemory<'_>,
@@ -60,9 +57,6 @@ pub(crate) fn wrapped_import(
     u64::try_from(address).ok()
 }
 
-// an inline hook overwrites an export's first instruction with a jump to its own code, and whoever
-// reads the api through that jump lands on the way there: the one export whose jumps end where
-// this landing's do is the api it stands for
 fn hooked_export(
     exports: &ExportIndex,
     memory: &ProcessMemory<'_>,
@@ -90,8 +84,6 @@ fn jumps_end(memory: &ProcessMemory<'_>, bits: u32, start: u64) -> Option<u64> {
     (at != start).then_some(at)
 }
 
-// an inline hook keeps the instructions its jump overwrote in a trampoline that runs them and jumps
-// back past them: what the trampoline stands for is the export that far before its jump's target
 fn through_trampoline(
     exports: &ExportIndex,
     memory: &ProcessMemory<'_>,
@@ -150,8 +142,6 @@ fn jump_target(insn: &Instruction, memory: &ProcessMemory<'_>, bits: u32) -> Opt
     Some(u64::from_le_bytes(value))
 }
 
-// each argument in its own place; a register past what the api takes may still hold a copy of one
-// passed before it
 fn passed_as_they_came(arguments: &[Argument]) -> bool {
     arguments
         .iter()

@@ -70,7 +70,6 @@ fn section_never_decrypted(memory: &[u8], layout: &SectionLayout<'_>, page_flags
     has_unwritten_high_entropy_page(slice, start, page_flags)
 }
 
-// heuristic: entropy says nothing certain about encryption
 fn has_unwritten_high_entropy_page(section: &[u8], start: usize, page_flags: &[u8]) -> bool {
     let mut offset = 0usize;
 

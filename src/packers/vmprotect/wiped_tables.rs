@@ -20,8 +20,8 @@ const ZERO_SPACING: usize = 32; // zero density: fill vs data
 const TAIL: usize = 8;
 const TAIL_PADDING: usize = 2; // 00 or ff bytes that end the wipe
 const GUARD_FLAGS_LEN: usize = 4;
-const LEFT: &str = "left where the packer moved it";
-const FOUND_BY_WIPE: &str = "put back over the one run of wiped bytes that fits it";
+const LEFT: &str = "left_moved";
+const FOUND_BY_WIPE: &str = "wiped_run_fits";
 
 pub(super) struct WipedTables<'a> {
     pub(super) model: &'a PeModel,
@@ -108,7 +108,6 @@ impl WipedTables<'_> {
         )
     }
 
-    // true: the check pointer still leads into the packer's block
     fn return_guard_check(&self, restored: &[u8], config: &mut [u8]) -> bool {
         let kind = self.model.kind;
         let field = match kind {
@@ -219,16 +218,10 @@ fn describe_load_config(config: &LoadConfig, report: &mut PackerReport) {
     report.inferred(Part::LoadConfig, FOUND_BY_WIPE);
 
     if config.guard_in_block {
-        report.partly_failed(
-            Part::LoadConfig,
-            "its guard check pointer still leads into the packer's block",
-        );
+        report.partly_failed(Part::LoadConfig, "guard_check_in_packer");
     }
     if config.dropped_handlers > 0 {
-        report.notes.push(format!(
-            "{} safe exception handlers outside the program's code dropped from the load config",
-            config.dropped_handlers
-        ));
+        report.fact("seh_handlers_dropped", config.dropped_handlers);
     }
 }
 

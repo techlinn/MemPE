@@ -22,9 +22,8 @@ use crate::unpack::tables::{
 };
 use crate::unpack::x86::opcodes::MOV_REG_IMM32;
 use crate::unpack::{
-    ImportedFunction, InitialData, ModuleImports, Origin, PACKER_HEADER_BYTES, PackerId,
-    PackerImports, PackerReport, Part, Step, Unpacked, find_pattern, hex, need, pattern_at,
-    with_initial_data,
+    ImportedFunction, ModuleImports, Origin, PackerId, PackerImports, PackerReport, Part, Step,
+    Unpacked, find_pattern, hex, need, pattern_at,
 };
 
 const NAME: PackerId = PackerId::Mew;
@@ -38,10 +37,10 @@ const MODIFIED_10: &str = "10 (modified stub)";
 const MODIFIED_5: &str = "5 (modified stub)";
 const STOCK_5: &str = "5";
 const MOV_ESI: u8 = MOV_REG_IMM32 + ESI;
-const ASSUMED_LZMA: &str = "decoded with LZMA properties not checked against the stub";
-const NAMES_BY_EXTENSION: &str = "module names told from function names by their extension";
-const SEVERAL_TABLES: &str = "several tables fit the decrypt stub";
-const NO_DECRYPT_LOOP: &str = "no decrypt loop follows the table load";
+const ASSUMED_LZMA: &str = "lzma_props_assumed";
+const NAMES_BY_EXTENSION: &str = "names_by_extension";
+const SEVERAL_TABLES: &str = "several_tables";
+const NO_DECRYPT_LOOP: &str = "no_decrypt_loop";
 const MAX_LZMA_BLOCKS: usize = 256;
 const ENTRY_11: usize = 4;
 const STREAMS_11: usize = 8;
@@ -570,7 +569,7 @@ fn backward_imports(image: &[u8], table: usize, base: usize) -> Option<ListedImp
     None
 }
 
-// the loop the stub runs next, its jumps followed: modified stubs move it into a cave
+// modified stubs move the loop into a cave
 fn stub_keys(bytes: &[u8], load_at: usize) -> Option<[u8; 3]> {
     let decryptor = next_decrypt_loop(bytes, load_at)?;
 
@@ -653,7 +652,6 @@ fn restore_encrypted(
             .rotate_right(u32::from(right) % 8)
     };
 
-    let linked_base = origin.linked_base();
     let file = origin.read_file().and_then(|file| mapped_file(file, image));
     let pristine = file.and_then(|mut file| {
         file.get_mut(range.clone())?
@@ -661,10 +659,7 @@ fn restore_encrypted(
             .for_each(|byte| *byte = decrypt(*byte));
         Some(file)
     });
-    let in_memory = need(
-        image.bytes().get(range.clone()),
-        "the encrypted section is not in the image",
-    )?;
+    let in_memory = need(image.bytes().get(range.clone()), "section_outside_image")?;
     let decrypted_in_memory = stub_decrypted(in_memory, decrypt);
     let finished = match &pristine {
         Some(pristine) => Some(in_memory) == pristine.get(range.clone()),
@@ -674,10 +669,7 @@ fn restore_encrypted(
     let mut restored = image.bytes().to_vec();
     let mut report = PackerReport::new(NAME, Some(version.to_owned()));
     if pristine.is_none() && decrypted_in_memory.is_none() {
-        report.failed_with(
-            Part::Code,
-            "could not tell whether the stub had decrypted it",
-        );
+        report.failed_with(Part::Code, "decrypt_state_unknown");
     }
 
     if !finished {
@@ -691,8 +683,8 @@ fn restore_encrypted(
         restored[range.clone()].copy_from_slice(&code); // a copy of the bytes in_memory came from
 
         match from_file {
-            Some(_) => report.restored_with(Part::Code, "from the packed file"),
-            None => report.inferred(Part::Code, "decrypted in memory, its state was estimated"),
+            Some(_) => report.restored_with(Part::Code, "packed_file"),
+            None => report.inferred(Part::Code, "decrypt_state_estimated"),
         }
     }
 
@@ -711,34 +703,14 @@ fn restore_encrypted(
     let cleared = read_u32(&restored, flags_at)
         .ok()
         .and_then(|flags| write_u32(&mut restored, flags_at, flags & !IMAGE_SCN_MEM_WRITE).ok());
-    need(
-        cleared,
-        "the encrypted section's header is not in the image",
-    )?;
-    report.inferred(
-        Part::SectionFlags,
-        "write access taken as added by the packer",
-    );
+    need(cleared, "section_header_outside_image")?;
+    report.inferred(Part::SectionFlags, "write_taken_as_packers");
 
     if clear_header_slack(&mut restored) {
-        report.notes.push(PACKER_HEADER_BYTES.to_string());
+        report.fact("header_slack", "cleared");
     }
 
-    let fresh = pristine.filter(|_| finished).and_then(|pristine| {
-        with_initial_data(
-            image.bytes(),
-            &restored,
-            InitialData {
-                bytes: &pristine,
-                base: linked_base?,
-            },
-            origin.base,
-            image.bytes().len(),
-            &[],
-        )
-    });
-
-    Unpacked::restored(restored, report, imports, fresh)
+    Unpacked::restored(restored, report, imports)
 }
 
 // unencrypted code and data are mostly zero bytes

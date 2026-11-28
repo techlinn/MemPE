@@ -100,7 +100,7 @@ pub(crate) struct CapturedImage {
     pub(crate) backing: FileBacking,
     pub(crate) resident_pages: usize,
     pub(crate) private_pages: usize,
-    pub(crate) page_flags: Vec<u8>, // shorter than the image: the rest was not measured
+    pub(crate) page_flags: Vec<u8>,
 }
 
 pub(crate) struct Capture {

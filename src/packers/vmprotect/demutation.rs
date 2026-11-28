@@ -1,57 +1,94 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use iced_x86::{
-    BlockEncoder, BlockEncoderOptions, Code, FlowControl, Instruction, InstructionBlock,
-    InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register, RflagsBits,
+    Code, Encoder, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
+    Register, RflagsBits,
 };
 
 use super::imports;
 use crate::unpack::Origin;
-use crate::unpack::x86::StubExit;
 use crate::unpack::x86::branches::{
-    JUMP_REL32, MAX_CALL_PADDING, STATUS_RFLAGS, decode_at, direct_branches, is_immediate,
-    is_near_immediate, near_jump, retarget, signed,
+    CALL_REL32, JUMP_REL32, REL32_LEN, STATUS_RFLAGS, decode_at, fixed_address, is_near_immediate,
+    near_jump, rel32_target, relative, signed,
 };
+use crate::unpack::x86::opcodes::{LEA, MODRM_DISP32, MODRM_DISP32_MASK, REX_W, REX_WR, nop_fill};
+use crate::unpack::x86::{EntryKind, StubExit, call_returns, entry_kind};
 
 const GPR_COUNT: usize = 16;
-const FAST_FAIL: u8 = 0x29; // int 29h, __fastfail
 const UNTRACKED_FLAGS: u32 = RflagsBits::DF | RflagsBits::IF;
-const MAX_INSNS: usize = 4_000;
-pub(super) const MIN_REAL_INSNS: usize = 4;
+const MAX_INSNS: usize = 20_000;
 pub(super) const MAX_TARGETS: usize = 50_000;
 const ALL_BYTES: u8 = 0xFF;
-
-const STACK_WINDOW: i64 = 128;
-const WHOLE_STACK: u128 = u128::MAX;
+const SUB_OPCODES: Range<u8> = 0x28..0x2C; // xor's are 8 higher
+const TO_XOR: u8 = 8;
+const LEGACY_PREFIXES: [u8; 10] = [0x66, 0x67, 0xF2, 0xF3, 0x2E, 0x36, 0x3E, 0x26, 0x64, 0x65];
+const REX: Range<u8> = 0x40..0x50;
+const RIP_LEA_LEN: usize = 7; // rex.w 8d modrm disp32
+const NORETURN_INSNS: usize = 4096;
+const PROLOGUE_INSNS: usize = 32;
+const MOV_EAX_IMM32: u8 = 0xB8;
+const MOV_EAX_IMM32_LEN: usize = 5;
+const NORETURN_DEPTH: u32 = 4;
+const NORETURN_APIS: [&str; 18] = [
+    "ExitProcess",
+    "ExitThread",
+    "FreeLibraryAndExitThread",
+    "RtlExitUserThread",
+    "RtlExitUserProcess",
+    "RaiseFailFastException",
+    "_CxxThrowException",
+    "abort",
+    "exit",
+    "_exit",
+    "_Exit",
+    "quick_exit",
+    "terminate",
+    "__std_terminate",
+    "_invalid_parameter_noinfo_noreturn",
+    "_invoke_watson",
+    "longjmp",
+    "_amsg_exit",
+];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Live {
-    regs: [u8; GPR_COUNT], // one bit per live byte
+    regs: [u8; GPR_COUNT], // a bit per live byte
     flags: u32,
-    stack: u128, // live bytes below entry sp
 }
+
+const ALL_LIVE: Live = Live {
+    regs: [ALL_BYTES; GPR_COUNT],
+    flags: STATUS_RFLAGS,
+};
 
 struct Effect {
     reads: [u8; GPR_COUNT],
-    defs: [u8; GPR_COUNT],  // may write: decides kept
-    kills: [u8; GPR_COUNT], // must write: ends liveness
+    defs: [u8; GPR_COUNT],  // may write
+    kills: [u8; GPR_COUNT], // must write
     reads_flags: u32,
     writes_flags: u32,
-    reads_stack: u128,
-    defs_stack: u128,
-    kills_stack: u128,
-    keep: bool, // branch, unpinnable write, side effect
+    keep: bool,
 }
 
 pub(super) struct Payload<'a> {
     range: Range<u64>,
     image: &'a [u8],
     origin: &'a Origin<'a>,
-    bits: u32,
+    pub(super) bits: u32,
     exits: RefCell<HashMap<u64, StubExit>>,
-    stubs: RefCell<HashMap<usize, bool>>,
+    stubs: RefCell<HashMap<(usize, bool), bool>>,
+    apis: RefCell<HashMap<(usize, bool), Option<u64>>>,
+    machines: RefCell<HashMap<u64, EntryKind>>,
+    returning: RefCell<HashMap<u64, bool>>,
+    comes_back: RefCell<HashMap<u64, bool>>,
+}
+
+enum Continues {
+    Next,
+    At(u64),
+    Never,
 }
 
 impl<'a> Payload<'a> {
@@ -64,26 +101,227 @@ impl<'a> Payload<'a> {
             bits,
             exits: RefCell::default(),
             stubs: RefCell::default(),
+            apis: RefCell::default(),
+            machines: RefCell::default(),
+            returning: RefCell::default(),
+            comes_back: RefCell::default(),
         }
     }
 
-    // a stub returns past vmp's padding byte
+    fn base(&self) -> u64 {
+        self.origin.base as u64
+    }
+
+    fn start(&self) -> usize {
+        (self.range.start - self.base()) as usize
+    }
+
+    // past vmp's spare byte
     fn exit(&self, site: u64) -> StubExit {
-        *self.exits.borrow_mut().entry(site).or_insert_with(|| {
-            site.checked_sub(self.origin.base as u64)
-                .and_then(|at| usize::try_from(at).ok())
-                .map_or(StubExit::Unknown, |at| {
-                    imports::site_exit(self.image, self.origin, self.bits, at)
-                })
+        if let Some(known) = self.exits.borrow().get(&site) {
+            return *known;
+        }
+
+        let exit = site
+            .checked_sub(self.base())
+            .and_then(|at| usize::try_from(at).ok())
+            .map_or(StubExit::Unknown, |at| {
+                imports::site_exit(self.image, self.origin, self.bits, at)
+            });
+        self.exits.borrow_mut().insert(site, exit);
+        exit
+    }
+
+    // mutation writes import calls as bare 5-byte calls
+    fn is_import_stub(&self, site: usize, bare: bool) -> bool {
+        if let Some(known) = self.stubs.borrow().get(&(site, bare)) {
+            return *known;
+        }
+
+        let stub = imports::is_stub(self.image, self.origin, self.bits, site, bare);
+        self.stubs.borrow_mut().insert((site, bare), stub);
+        stub
+    }
+
+    fn entry_kind(&self, target: u64) -> EntryKind {
+        if let Some(known) = self.machines.borrow().get(&target) {
+            return *known;
+        }
+
+        let kind = match self.opens_with_proven_call(target) {
+            true => EntryKind::Code,
+            false => entry_kind(
+                self.image,
+                self.base(),
+                self.bits,
+                target,
+                Some(self.origin.memory),
+            ),
+        };
+        self.machines.borrow_mut().insert(target, kind);
+        kind
+    }
+
+    fn enters_machine(&self, target: u64) -> bool {
+        self.entry_kind(target) == EntryKind::Machine
+    }
+
+    fn compiled(&self, target: u64) -> bool {
+        self.entry_kind(target) == EntryKind::Code
+    }
+
+    // mutation moves the code after an import call
+    fn opens_with_proven_call(&self, target: u64) -> bool {
+        let mut at = target;
+        for _ in 0..PROLOGUE_INSNS {
+            let Some(insn) = decode_at(self.image, self.base(), self.bits, at) else {
+                return false;
+            };
+            if insn.mnemonic() == Mnemonic::Push {
+                at = insn.next_ip();
+                continue;
+            }
+            if insn.flow_control() == FlowControl::UnconditionalBranch && is_near_immediate(&insn) {
+                at = insn.near_branch_target(); // mutation splits blocks with jmps
+                continue;
+            }
+            let call = insn.flow_control() == FlowControl::Call && is_near_immediate(&insn);
+            let site = usize::try_from(at - self.base());
+            return call && site.is_ok_and(|site| self.stub_api(site, true).is_some());
+        }
+        false
+    }
+
+    // vmp leaves a dead jmp after a noreturn call
+    fn calls_noreturn(
+        &self,
+        insn: &Instruction,
+        functions: &BTreeSet<u64>,
+        depth: u32,
+        bare: bool,
+    ) -> bool {
+        let target = match insn.flow_control() {
+            FlowControl::Call if is_near_immediate(insn) => insn.near_branch_target(),
+            FlowControl::IndirectCall => return self.slot_noreturn(insn),
+            _ => return false,
+        };
+
+        if let Some(api) = self.stub_api((insn.ip() - self.base()) as usize, bare) {
+            return self.noreturn_api(api);
+        }
+        if self.contains(target) && !functions.contains(&target) {
+            return false;
+        }
+        depth < NORETURN_DEPTH && self.never_returns(target, functions, depth)
+    }
+
+    fn stub_api(&self, site: usize, bare: bool) -> Option<u64> {
+        if let Some(known) = self.apis.borrow().get(&(site, bare)) {
+            return *known;
+        }
+
+        let api = imports::stub_target(self.image, self.origin, self.bits, site, bare);
+        self.apis.borrow_mut().insert((site, bare), api);
+        api
+    }
+
+    fn noreturn_api(&self, api: u64) -> bool {
+        usize::try_from(api).is_ok_and(|api| {
+            self.origin
+                .exports
+                .names_at(api)
+                .any(|name| NORETURN_APIS.contains(&name))
         })
     }
 
-    fn is_import_stub(&self, site: usize) -> bool {
-        *self
-            .stubs
-            .borrow_mut()
-            .entry(site)
-            .or_insert_with(|| imports::is_stub(self.image, self.origin, self.bits, site))
+    fn slot_noreturn(&self, insn: &Instruction) -> bool {
+        let width = self.bits as usize / 8;
+        let pointer = fixed_address(insn)
+            .and_then(|slot| usize::try_from(slot.checked_sub(self.base())?).ok())
+            .and_then(|slot| self.image.get(slot..slot + width))
+            .map(|raw| {
+                raw.iter()
+                    .rev()
+                    .fold(0u64, |value, byte| value << 8 | u64::from(*byte))
+            });
+        pointer.is_some_and(|api| self.noreturn_api(api))
+    }
+
+    fn never_returns(&self, start: u64, functions: &BTreeSet<u64>, depth: u32) -> bool {
+        if let Some(returns) = self.returning.borrow().get(&start) {
+            return !*returns;
+        }
+
+        let never = self.no_ret_reached(start, functions, depth);
+        self.returning.borrow_mut().insert(start, !never);
+        never
+    }
+
+    fn no_ret_reached(&self, start: u64, functions: &BTreeSet<u64>, depth: u32) -> bool {
+        let bare = self.contains(start);
+        let mut seen = HashSet::new();
+        let mut work = vec![start];
+        while let Some(at) = work.pop() {
+            if !seen.insert(at) {
+                continue;
+            }
+            let Some(insn) = decode_at(self.image, self.base(), self.bits, at) else {
+                return false;
+            };
+            if seen.len() > NORETURN_INSNS {
+                return false;
+            }
+
+            if matches!(
+                insn.mnemonic(),
+                Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq
+            ) {
+                return false; // vmp's own code
+            }
+
+            match insn.flow_control() {
+                FlowControl::Next => work.push(insn.next_ip()),
+                FlowControl::ConditionalBranch if is_near_immediate(&insn) => {
+                    work.extend([insn.next_ip(), insn.near_branch_target()]);
+                }
+                FlowControl::UnconditionalBranch if is_near_immediate(&insn) => {
+                    let target = insn.near_branch_target();
+                    if !self.in_image(target) {
+                        return false;
+                    }
+                    work.push(target);
+                }
+                FlowControl::IndirectBranch if self.slot_noreturn(&insn) => {}
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    if !self.calls_noreturn(&insn, functions, depth + 1, bare) {
+                        work.push(self.resume_after(&insn).unwrap_or(insn.next_ip()));
+                    }
+                }
+                FlowControl::Interrupt | FlowControl::Exception => {} // int3, ud2, int 29h
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn returns_into_program(&self, insn: &Instruction) -> Option<u64> {
+        if let Some(back) = self.resume_after(insn) {
+            return Some(back);
+        }
+
+        let site = insn.ip();
+        if let Some(known) = self.comes_back.borrow().get(&site) {
+            return known.then_some(insn.next_ip());
+        }
+        let back = call_returns(
+            self.image,
+            self.base(),
+            self.bits,
+            site,
+            Some(self.origin.memory),
+        );
+        self.comes_back.borrow_mut().insert(site, back);
+        back.then_some(insn.next_ip())
     }
 
     pub(super) fn resume_after(&self, insn: &Instruction) -> Option<u64> {
@@ -97,307 +335,827 @@ impl<'a> Payload<'a> {
         self.range.contains(&address)
     }
 
+    fn in_image(&self, address: u64) -> bool {
+        address >= self.base() && address < self.range.end
+    }
+
     fn calls_in(&self, insn: &Instruction) -> bool {
         insn.flow_control() == FlowControl::Call
             && is_near_immediate(insn)
             && self.contains(insn.near_branch_target())
     }
+
+    // calls between protected functions go to the mutated copy
+    fn continues(&self, insn: &Instruction, functions: &BTreeSet<u64>) -> Continues {
+        let target = insn.near_branch_target();
+        if !self.contains(target) || functions.contains(&target) || self.enters_machine(target) {
+            return Continues::Next;
+        }
+
+        match self.exit(insn.ip()) {
+            StubExit::Returns(back) => Continues::At(back),
+            StubExit::TailJumps => Continues::Never,
+            StubExit::Unknown => Continues::Next,
+        }
+    }
 }
 
-struct Cleaned {
-    insns: Vec<Instruction>, // flow order, branches retargeted
-    complete: bool,          // false: partly undecodable
+#[derive(Default)]
+pub(super) struct Cleaned {
+    pub(super) functions: Vec<usize>,
+    pub(super) machine_entries: Vec<usize>,
+    pub(super) junk: usize,
+    pub(super) restored: usize,
+    pub(super) rets_inlined: usize,
+    pub(super) code: Vec<Range<usize>>,
+    pub(super) capped: usize,
+    pub(super) not_compiled: usize,
+    pub(super) truncated: bool,
+    pub(super) landings: HashSet<usize>,
 }
 
-fn clean(image: &[u8], base: u64, bits: u32, entry: u64, payload: &Payload<'_>) -> Cleaned {
-    let insns = decode(image, base, bits, entry, payload);
-    let succ = successors(&insns, payload);
+struct Function {
+    insns: BTreeMap<u64, Instruction>,
+    succ: BTreeMap<u64, Vec<u64>>,
+    callees: Vec<(u64, u64)>,
+    capped: bool,
+}
 
-    let offsets = stack_offsets(&insns, &succ, entry, bits, payload);
+// vmp's tables point into the mutated layout
+pub(super) fn clean_in_place(
+    restored: &mut [u8],
+    code: &[Range<usize>],
+    payload: &Payload<'_>,
+    named: &[usize],
+) -> Cleaned {
+    let base = payload.base();
+    let jumps = jump_targets(payload.image, code, payload);
+    let sites: HashSet<usize> = jumps.iter().map(|(site, _)| *site).collect();
+    let entered: HashSet<u64> = jumps
+        .iter()
+        .map(|(_, target)| base + *target as u64)
+        .collect();
+    let (named_only, any_root) = reached_jumps(payload, code, named);
+    let mut program: HashMap<usize, i64> = referenced(payload, &sites, named)
+        .into_iter()
+        .map(|site| (site, 0))
+        .collect();
+    for (site, pushed) in named_only.jumps.iter().chain(&any_root.jumps) {
+        if let Some(pushed) = pushed {
+            program.entry(*site).or_insert(*pushed);
+        }
+    }
+    let mut machines: BTreeSet<usize> = named_only
+        .machines
+        .into_iter()
+        .chain(any_root.machines)
+        .collect();
+    machines.extend(
+        jumps
+            .iter()
+            .filter(|(site, _)| any_root.jumps.contains_key(site) && !program.contains_key(site))
+            .map(|(_, target)| *target)
+            .filter(|target| payload.enters_machine(base + *target as u64)),
+    );
+    let jump_of: HashMap<usize, usize> = jumps.iter().copied().collect();
+    let mut targets = BTreeMap::new();
+    let mut pushed_before: HashMap<u64, i64> = HashMap::new();
+    for (site, target) in jumps.into_iter() {
+        if let Some(pushed) = program.get(&site) {
+            targets.entry(target).or_insert(site);
+            let least = pushed_before.entry(base + target as u64).or_insert(*pushed);
+            *least = (*least).min(*pushed);
+        }
+    }
+
+    let mut cleaned = Cleaned {
+        truncated: targets.len() > MAX_TARGETS,
+        machine_entries: machines.into_iter().collect(),
+        ..Cleaned::default()
+    };
+
+    let mut functions = BTreeSet::new();
+    for (target, site) in targets.into_iter().take(MAX_TARGETS) {
+        if payload.is_import_stub(site, false) {
+            continue;
+        }
+        match payload.compiled(base + target as u64) {
+            true => {
+                functions.insert(base + target as u64);
+            }
+            false => cleaned.machine_entries.push(target),
+        }
+    }
+
+    let mut work: Vec<u64> = functions.iter().copied().collect();
+    let mut decoded: BTreeMap<u64, Instruction> = BTreeMap::new();
+    let mut dead: BTreeMap<u64, bool> = BTreeMap::new();
+    let mut landings: HashSet<u64> = HashSet::new();
+    let mut holes: Vec<Range<usize>> = Vec::new();
+    let mut jumps_out: Vec<(u64, u64)> = Vec::new();
+    let in_code = |rva: usize| code.iter().any(|range| range.contains(&rva));
+    let mut program_calls: Vec<usize> = Vec::new();
+    let mut walked: HashSet<usize> = HashSet::new();
+    loop {
+        while let Some(entry) = work.pop() {
+            let function = decode(entry, payload, &functions);
+            let pushed = pushed_before.get(&entry).copied().unwrap_or(0);
+            if !keeps_its_stack(&function, entry, pushed, payload.bits) {
+                functions.remove(&entry);
+                cleaned.not_compiled += 1;
+                continue;
+            }
+            holes.extend(in_holes(&function, payload));
+            jumps_out.extend(function.insns.values().filter_map(|insn| {
+                let branch = matches!(
+                    insn.flow_control(),
+                    FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
+                );
+                let target = insn.near_branch_target();
+                (branch && is_near_immediate(insn) && !payload.contains(target))
+                    .then_some((insn.ip(), target))
+            }));
+            for (site, callee) in &function.callees {
+                if !payload.contains(*callee) {
+                    program_calls.extend(payload.contains(*site).then(|| (callee - base) as usize));
+                    continue;
+                }
+                // vmp keeps a jmp at every protected entry
+                let mutated = !functions.contains(callee)
+                    && entered.contains(callee)
+                    && payload.compiled(*callee)
+                    && !payload.is_import_stub((site - base) as usize, true);
+                if mutated && functions.insert(*callee) {
+                    work.push(*callee);
+                }
+            }
+
+            cleaned.capped += usize::from(function.capped);
+            landings.extend(branch_landings(&function));
+            for (at, removable) in removable(&function, payload) {
+                *dead.entry(at).or_insert(true) &= removable;
+                decoded.insert(at, function.insns[&at]);
+            }
+        }
+
+        let roots: Vec<usize> = program_calls
+            .drain(..)
+            .filter(|root| walked.insert(*root))
+            .collect();
+        if roots.is_empty() {
+            break;
+        }
+        let reached = walk_program(payload, &in_code, roots.into_iter());
+        cleaned.machine_entries.extend(reached.machines);
+        for (site, pushed) in reached.jumps {
+            let (Some(pushed), Some(target)) = (pushed, jump_of.get(&site)) else {
+                continue;
+            };
+            let entry = base + *target as u64;
+            if !functions.contains(&entry)
+                && !payload.is_import_stub(site, false)
+                && payload.compiled(entry)
+            {
+                functions.insert(entry);
+                pushed_before.insert(entry, pushed);
+                work.push(entry);
+            }
+        }
+    }
+    for at in disputed(&decoded) {
+        dead.insert(at, false);
+        decoded.remove(&at); // decoded two ways
+    }
+
+    let returns: HashMap<u64, Instruction> = decoded
+        .iter()
+        .filter(|(at, _)| !dead[*at])
+        .filter_map(|(at, insn)| Some((*at, returns_at(payload, insn)?)))
+        .collect();
+
+    let mut written: HashSet<u64> = HashSet::new();
+    for (at, insn) in &decoded {
+        if dead[at] {
+            continue;
+        }
+        let span = jump_back(
+            restored, payload, insn, &decoded, &dead, &landings, &returns,
+        );
+        if let Some(span) = span {
+            cleaned.restored += 1;
+            written.extend(decoded.range(span).map(|(at, _)| *at));
+        }
+    }
+    for (at, ret) in &returns {
+        if written.contains(at) {
+            continue;
+        }
+        let jump = rva_range(base, &decoded[at]);
+        let source = rva_range(base, ret).and_then(|source| payload.image.get(source));
+        if let (Some(bytes), Some(source)) = (jump.and_then(|jump| restored.get_mut(jump)), source)
+        {
+            bytes[..source.len()].copy_from_slice(source);
+            nop_fill(&mut bytes[source.len()..]);
+            cleaned.rets_inlined += 1;
+            written.insert(*at);
+        }
+    }
+    for (at, insn) in &decoded {
+        if written.contains(at) {
+            continue;
+        }
+        let Some(range) = rva_range(base, insn) else {
+            continue;
+        };
+        match dead[at] {
+            true if insn.mnemonic() != Mnemonic::Nop => {
+                if let Some(bytes) = restored.get_mut(range) {
+                    nop_fill(bytes);
+                    cleaned.junk += 1;
+                }
+            }
+            false if xor_back(restored, range, insn, payload.bits) => cleaned.restored += 1,
+            _ => {}
+        }
+    }
+
+    cleaned.functions = functions
+        .iter()
+        .filter_map(|entry| usize::try_from(entry - base).ok())
+        .collect();
+    let in_section = decoded.values().filter_map(|insn| rva_range(base, insn));
+    cleaned.code = merged(in_section.chain(holes));
+    cleaned.landings = jumps_out
+        .into_iter()
+        .filter(|(jump, _)| !written.contains(jump))
+        .filter_map(|(_, target)| usize::try_from(target.checked_sub(base)?).ok())
+        .collect();
+    cleaned
+}
+
+fn rva_range(base: u64, insn: &Instruction) -> Option<Range<usize>> {
+    let start = usize::try_from(insn.ip().checked_sub(base)?).ok()?;
+    Some(start..start + insn.len())
+}
+
+fn merged(ranges: impl Iterator<Item = Range<usize>>) -> Vec<Range<usize>> {
+    let mut sorted: Vec<Range<usize>> = ranges.collect();
+    sorted.sort_by_key(|range| range.start);
+
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for range in sorted {
+        match out.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => out.push(range),
+        }
+    }
+    out
+}
+
+fn disputed(decoded: &BTreeMap<u64, Instruction>) -> Vec<u64> {
+    let mut clashes = Vec::new();
+    let mut previous: Option<&Instruction> = None;
+    for insn in decoded.values() {
+        if let Some(before) = previous.filter(|before| before.next_ip() > insn.ip()) {
+            clashes.extend([before.ip(), insn.ip()]);
+        }
+        if previous.is_none_or(|before| insn.next_ip() > before.next_ip()) {
+            previous = Some(insn);
+        }
+    }
+    clashes
+}
+
+fn decode(entry: u64, payload: &Payload<'_>, functions: &BTreeSet<u64>) -> Function {
+    let mut function = Function {
+        insns: BTreeMap::new(),
+        succ: BTreeMap::new(),
+        callees: Vec::new(),
+        capped: false,
+    };
+
+    let mut work = vec![entry];
+    while let Some(at) = work.pop() {
+        if function.insns.contains_key(&at) {
+            continue;
+        }
+        if function.insns.len() >= MAX_INSNS {
+            function.capped = true;
+            break;
+        }
+        let Some(insn) = decode_at(payload.image, payload.base(), payload.bits, at) else {
+            continue;
+        };
+
+        let next = edges(&insn, payload, functions, &mut function.callees);
+        work.extend(next.iter().copied());
+        function.succ.insert(at, next);
+        function.insns.insert(at, insn);
+    }
+    function
+}
+
+fn edges(
+    insn: &Instruction,
+    payload: &Payload<'_>,
+    functions: &BTreeSet<u64>,
+    callees: &mut Vec<(u64, u64)>,
+) -> Vec<u64> {
+    match insn.flow_control() {
+        FlowControl::Next => vec![insn.next_ip()],
+        FlowControl::ConditionalBranch if is_near_immediate(insn) => {
+            vec![insn.next_ip(), insn.near_branch_target()]
+        }
+        FlowControl::UnconditionalBranch if is_near_immediate(insn) => {
+            // sdk regions start anywhere, at any stack depth
+            let target = insn.near_branch_target();
+            (payload.in_image(target) && payload.compiled(target))
+                .then_some(target)
+                .into_iter()
+                .collect()
+        }
+        FlowControl::Call | FlowControl::IndirectCall
+            if payload.calls_noreturn(insn, functions, 0, true) =>
+        {
+            Vec::new()
+        }
+        FlowControl::Call if is_near_immediate(insn) => {
+            let target = insn.near_branch_target();
+            if payload.in_image(target) {
+                callees.push((insn.ip(), target));
+            }
+
+            let from_program = !payload.contains(insn.ip()) && payload.contains(target);
+            match payload.continues(insn, functions) {
+                Continues::Next if from_program && !functions.contains(&target) => {
+                    payload.returns_into_program(insn).into_iter().collect()
+                }
+                Continues::Next => vec![insn.next_ip()],
+                Continues::At(back) => vec![back],
+                Continues::Never => Vec::new(),
+            }
+        }
+        FlowControl::IndirectCall => vec![insn.next_ip()],
+        _ => Vec::new(),
+    }
+}
+
+// vm handlers lift the stack above their entry at once
+fn keeps_its_stack(function: &Function, entry: u64, pushed: i64, bits: u32) -> bool {
+    let mut depth: HashMap<u64, i64> = HashMap::new();
+    let mut work = vec![(entry, 0i64)];
+    while let Some((at, here)) = work.pop() {
+        if let Some(known) = depth.get(&at) {
+            if *known != here {
+                return false;
+            }
+            continue;
+        }
+        let Some(insn) = function.insns.get(&at) else {
+            continue;
+        };
+        depth.insert(at, here);
+
+        let Some(moved) = stack_moved(insn, bits) else {
+            continue;
+        };
+        let after = here + moved;
+        if after > pushed {
+            return false;
+        }
+        work.extend(function.succ[&at].iter().map(|next| (*next, after)));
+    }
+    true
+}
+
+// msvc x64 large-frame prolog; __chkstk keeps rax
+fn probed_frame(image: &[u8], at: usize, insn: &Instruction) -> Option<i64> {
+    let sub_rax = insn.mnemonic() == Mnemonic::Sub
+        && insn.op0_kind() == OpKind::Register
+        && insn.op0_register() == Register::RSP
+        && insn.op1_kind() == OpKind::Register
+        && insn.op1_register() == Register::RAX;
+    let call = at.checked_sub(REL32_LEN)?;
+    let mov = call.checked_sub(MOV_EAX_IMM32_LEN)?;
+    let shaped = image.get(call) == Some(&CALL_REL32) && image.get(mov) == Some(&MOV_EAX_IMM32);
+    let size: [u8; 4] = image.get(mov + 1..call)?.try_into().ok()?;
+    (sub_rax && shaped).then(|| -i64::from(u32::from_le_bytes(size)))
+}
+
+fn stack_moved(insn: &Instruction, bits: u32) -> Option<i64> {
+    let into_rsp =
+        insn.op0_kind() == OpKind::Register && insn.op0_register().full_register() == Register::RSP;
+    let by = || match insn.op1_kind() {
+        OpKind::Immediate8to32
+        | OpKind::Immediate32
+        | OpKind::Immediate8to64
+        | OpKind::Immediate32to64 => Some(signed(insn.immediate(1), bits)),
+        _ => None,
+    };
+
+    match insn.mnemonic() {
+        Mnemonic::Ret => Some(0),
+        Mnemonic::Call => (bits == 64).then_some(0), // x86 callees may pop args
+        Mnemonic::Enter | Mnemonic::Leave => None,
+        Mnemonic::Pop if into_rsp => None,
+        mnemonic
+            if pushes_or_pops(mnemonic)
+                || matches!(mnemonic, Mnemonic::Pushad | Mnemonic::Popad) =>
+        {
+            Some(i64::from(insn.stack_pointer_increment()))
+        }
+        Mnemonic::Sub if into_rsp => by().map(|by| -by),
+        Mnemonic::Add if into_rsp => by(),
+        Mnemonic::Lea if into_rsp && insn.memory_base().full_register() == Register::RSP => {
+            (insn.memory_index() == Register::None)
+                .then(|| signed(insn.memory_displacement64(), bits))
+        }
+        _ if into_rsp => None,
+        _ => Some(0),
+    }
+}
+
+fn branch_landings(function: &Function) -> impl Iterator<Item = u64> + '_ {
+    function.succ.iter().flat_map(move |(at, targets)| {
+        let next = function.insns[at].next_ip();
+        targets
+            .iter()
+            .copied()
+            .filter(move |target| *target != next)
+    })
+}
+
+// x86 vmp places blocks first fit in freed .text
+fn in_holes(function: &Function, payload: &Payload<'_>) -> Vec<Range<usize>> {
+    let base = payload.base();
+    let mut runs: Vec<(Vec<&Instruction>, u64)> = Vec::new();
+    let mut run: Vec<&Instruction> = Vec::new();
+    for (at, insn) in &function.insns {
+        if payload.contains(*at) || run.last().is_some_and(|last| last.next_ip() != *at) {
+            run.clear();
+        }
+        if payload.contains(*at) {
+            continue;
+        }
+
+        run.push(insn);
+        if insn.flow_control() == FlowControl::UnconditionalBranch && is_near_immediate(insn) {
+            runs.push((run.clone(), insn.near_branch_target()));
+        }
+        if !matches!(
+            insn.flow_control(),
+            FlowControl::Next | FlowControl::ConditionalBranch | FlowControl::Call
+        ) {
+            run.clear();
+        }
+    }
+
+    let mut joined: HashSet<u64> = HashSet::new();
+    loop {
+        let before = joined.len();
+        for (run, target) in &runs {
+            let back = payload.contains(*target)
+                || parked_ret(payload, *target)
+                || joined.contains(target);
+            if back {
+                joined.insert(run[0].ip());
+            }
+        }
+        if joined.len() == before {
+            break;
+        }
+    }
+
+    runs.iter()
+        .filter(|(run, _)| joined.contains(&run[0].ip()))
+        .flat_map(|(run, _)| run.iter().filter_map(|insn| rva_range(base, insn)))
+        .collect()
+}
+
+// spare byte of vmp's 6-byte import form
+fn parked_ret(payload: &Payload<'_>, at: u64) -> bool {
+    let image = payload.image;
+    let rva = (at - payload.base()) as usize;
+    let ret = matches!(image.get(rva), Some(0xC3 | 0xC2));
+    let site = rva.checked_sub(REL32_LEN);
+    let call = site.is_some_and(|site| image.get(site) == Some(&CALL_REL32));
+    ret && call
+        && site
+            .and_then(|site| rel32_target(image, site))
+            .is_some_and(|target| payload.contains(payload.base() + target as u64))
+}
+
+fn removable(function: &Function, payload: &Payload<'_>) -> Vec<(u64, bool)> {
+    let insns = &function.insns;
+    let succ = &function.succ;
 
     let mut factory = InstructionInfoFactory::new();
     let effects: BTreeMap<u64, Effect> = insns
         .iter()
-        .map(|(&at, insn)| {
-            let delta = offsets
-                .as_ref()
-                .and_then(|at_offset| at_offset.get(&at).copied());
-            (at, effect(insn, &mut factory, bits, delta))
-        })
+        .map(|(&at, insn)| (at, effect(insn, &mut factory)))
         .collect();
+    let live_in = liveness(insns, &effects, succ);
 
-    let live_in = liveness(&insns, &effects, &succ);
-    let live: BTreeSet<u64> = insns
+    insns
         .keys()
         .copied()
-        .filter(|&at| kept(&effects[&at], &exit_state(at, &insns, &succ, &live_in)))
-        .collect();
-
-    layout(&insns, &live, entry, bits, payload)
-}
-
-fn is_relay(insn: &Instruction, payload: &Payload<'_>) -> bool {
-    insn.flow_control() == FlowControl::UnconditionalBranch
-        && is_near_immediate(insn)
-        && payload.contains(insn.near_branch_target()) // leaving the payload: a tail call
-}
-
-fn layout(
-    insns: &BTreeMap<u64, Instruction>,
-    live: &BTreeSet<u64>,
-    entry: u64,
-    bits: u32,
-    payload: &Payload<'_>,
-) -> Cleaned {
-    let land = |mut at: u64| {
-        for _ in 0..MAX_INSNS {
-            match insns.get(&at) {
-                Some(insn) if is_relay(insn, payload) => at = insn.near_branch_target(),
-                Some(insn) if !live.contains(&at) && !leaves_payload(insn, payload) => {
-                    at = insn.next_ip()
+        .filter(|at| payload.contains(*at))
+        .map(|at| {
+            let insn = &insns[&at];
+            let gone = match insn.flow_control() {
+                FlowControl::Next => !kept(&effects[&at], &exit_state(at, succ, &live_in)),
+                FlowControl::UnconditionalBranch => {
+                    is_near_immediate(insn) && insn.near_branch_target() == insn.next_ip()
                 }
-                _ => break,
-            }
-        }
-        at
-    };
-
-    let mut out = Vec::new();
-    let mut placed = BTreeSet::new();
-    let mut complete = true;
-    let mut work = vec![entry]; // chunks joined by relays
-
-    while let Some(start) = work.pop() {
-        let mut at = land(start);
-        let mut falls_through = false;
-        loop {
-            let Some(&original) = insns.get(&at) else {
-                complete = false;
-                break;
+                _ => false,
             };
-            if placed.contains(&at) {
-                if falls_through {
-                    match jump(at, bits, out.len()) {
-                        Some(joined) => out.push(joined),
-                        None => complete = false,
-                    }
-                }
-                break;
-            }
-            falls_through = true;
-
-            let mut insn = original;
-            placed.insert(at);
-            if insn.flow_control() == FlowControl::ConditionalBranch && is_near_immediate(&insn) {
-                let target = land(insn.near_branch_target());
-                retarget(&mut insn, target);
-                work.push(target);
-            }
-            out.push(insn);
-
-            match insn.flow_control() {
-                FlowControl::Return
-                | FlowControl::UnconditionalBranch
-                | FlowControl::IndirectBranch => break,
-                _ if payload.calls_in(&insn) => {
-                    let back = match payload.exit(insn.ip()) {
-                        StubExit::Returns(back) => back,
-                        StubExit::TailJumps => break,
-                        StubExit::Unknown => {
-                            complete = false;
-                            break;
-                        }
-                    };
-                    let Some(padding) = back
-                        .checked_sub(insn.next_ip())
-                        .filter(|padding| *padding <= MAX_CALL_PADDING)
-                        .map(|padding| padding.max(1))
-                    // room for a call through an import slot
-                    else {
-                        complete = false;
-                        break;
-                    };
-
-                    for _ in 0..padding {
-                        out.push(Instruction::with(Code::Nopd));
-                    }
-                    at = land(back);
-                }
-                _ => at = land(insn.next_ip()),
-            }
-        }
-    }
-
-    Cleaned {
-        insns: out,
-        complete,
-    }
-}
-
-fn jump(target: u64, bits: u32, index: usize) -> Option<Instruction> {
-    let mut insn = near_jump(bits, target)?;
-    insn.set_ip(u64::MAX - index as u64); // unique ip for the encoder
-    Some(insn)
-}
-
-fn jump_targets(
-    image: &[u8],
-    base: u64,
-    bits: u32,
-    code: &[Range<usize>],
-    payload: &Payload<'_>,
-) -> BTreeMap<usize, usize> {
-    let mut targets = BTreeMap::new();
-    for branch in direct_branches(image, base, bits, code, &|insn| payload.resume_after(insn)) {
-        let rel32 = image.get(branch.site) == Some(&JUMP_REL32);
-        if !branch.call && rel32 && payload.contains(base + branch.target as u64) {
-            targets.entry(branch.target).or_insert(branch.site);
-        }
-    }
-    targets
-}
-
-fn cleanable(cleaned: &Cleaned) -> bool {
-    cleaned.complete
-        && real_insns(&cleaned.insns) >= MIN_REAL_INSNS
-        && !has_indirect_branch(cleaned)
-}
-
-fn has_indirect_branch(cleaned: &Cleaned) -> bool {
-    cleaned
-        .insns
-        .iter()
-        .any(|insn| insn.flow_control() == FlowControl::IndirectBranch)
-}
-
-#[derive(Default)]
-pub(super) struct Relocated {
-    pub(super) code: Vec<u8>, // new section; vmp reuses emptied space
-    pub(super) moved: Vec<Moved>,
-    pub(super) rejected: Vec<usize>, // jump targets in the payload that did not clean: vm entries or junk
-    pub(super) unencodable: usize,   // cleaned, but the encoder refused them
-    pub(super) truncated: bool,      // more targets than MAX_TARGETS
-}
-
-pub(super) struct Moved {
-    pub(super) site: usize,
-    pub(super) entry: u64,
-}
-
-pub(super) fn reencode(
-    image: &[u8],
-    base: u64,
-    bits: u32,
-    code: &[Range<usize>],
-    payload: &Payload<'_>,
-    at: u64,
-) -> Relocated {
-    let targets = jump_targets(image, base, bits, code, payload);
-    let mut relocated = Relocated {
-        truncated: targets.len() > MAX_TARGETS,
-        ..Relocated::default()
-    };
-
-    for (target, site) in targets.into_iter().take(MAX_TARGETS) {
-        if payload.is_import_stub(site) {
-            continue;
-        }
-
-        let cleaned = clean(image, base, bits, base + target as u64, payload);
-        if !cleanable(&cleaned) {
-            relocated.rejected.push(target);
-            continue;
-        }
-
-        let entry = at + relocated.code.len() as u64;
-        let block = InstructionBlock::new(&cleaned.insns, entry);
-        let Ok(encoded) = BlockEncoder::encode(bits, block, BlockEncoderOptions::NONE) else {
-            relocated.unencodable += 1;
-            continue;
-        };
-        relocated.code.extend(encoded.code_buffer);
-        relocated.moved.push(Moved { site, entry });
-    }
-    relocated
-}
-
-fn leaves_payload(insn: &Instruction, payload: &Payload<'_>) -> bool {
-    insn.flow_control() == FlowControl::UnconditionalBranch
-        && is_near_immediate(insn)
-        && !payload.contains(insn.near_branch_target())
-}
-
-fn real_insns(insns: &[Instruction]) -> usize {
-    insns
-        .iter()
-        .filter(|insn| insn.flow_control() == FlowControl::Next)
-        .count()
-}
-
-fn decode(
-    image: &[u8],
-    base: u64,
-    bits: u32,
-    entry: u64,
-    payload: &Payload<'_>,
-) -> BTreeMap<u64, Instruction> {
-    let mut insns = BTreeMap::new();
-    let mut work = vec![entry];
-    while let Some(at) = work.pop() {
-        if insns.contains_key(&at) {
-            continue;
-        }
-        let Some(insn) = decode_at(image, base, bits, at) else {
-            continue;
-        };
-
-        let next = edges(&insn, payload);
-        insns.insert(at, insn);
-        work.extend(next);
-        if insns.len() > MAX_INSNS {
-            break;
-        }
-    }
-    insns
-}
-
-fn edges(insn: &Instruction, payload: &Payload<'_>) -> Vec<u64> {
-    match insn.flow_control() {
-        FlowControl::Return | FlowControl::IndirectBranch => Vec::new(),
-        FlowControl::Interrupt | FlowControl::Exception
-            if matches!(insn.mnemonic(), Mnemonic::Int3 | Mnemonic::Ud2)
-                || (insn.mnemonic() == Mnemonic::Int && insn.immediate8() == FAST_FAIL) =>
-        {
-            Vec::new()
-        }
-        FlowControl::UnconditionalBranch if is_relay(insn, payload) => {
-            vec![insn.near_branch_target()]
-        }
-        FlowControl::Call if payload.calls_in(insn) => {
-            payload.resume_after(insn).into_iter().collect()
-        }
-        FlowControl::UnconditionalBranch => Vec::new(),
-        FlowControl::ConditionalBranch if is_near_immediate(insn) => {
-            vec![insn.next_ip(), insn.near_branch_target()]
-        }
-        _ => vec![insn.next_ip()],
-    }
-}
-
-fn successors(
-    insns: &BTreeMap<u64, Instruction>,
-    payload: &Payload<'_>,
-) -> BTreeMap<u64, Vec<u64>> {
-    insns
-        .iter()
-        .map(|(&at, insn)| {
-            let next = edges(insn, payload)
-                .into_iter()
-                .filter(|t| insns.contains_key(t))
-                .collect();
-            (at, next)
+            (at, gone)
         })
         .collect()
+}
+
+// vmp writes xor r, r as sub r, r
+fn xor_back(restored: &mut [u8], range: Range<usize>, insn: &Instruction, bits: u32) -> bool {
+    let same_register = insn.mnemonic() == Mnemonic::Sub
+        && insn.op_count() == 2
+        && insn.op0_kind() == OpKind::Register
+        && insn.op1_kind() == OpKind::Register
+        && insn.op0_register() == insn.op1_register();
+    if !same_register {
+        return false;
+    }
+
+    let Some(bytes) = restored.get_mut(range) else {
+        return false;
+    };
+    let prefixed = |byte: &u8| LEGACY_PREFIXES.contains(byte) || (bits == 64 && REX.contains(byte));
+    let Some(opcode) = bytes.iter().position(|byte| !prefixed(byte)) else {
+        return false;
+    };
+    if !SUB_OPCODES.contains(&bytes[opcode]) {
+        return false;
+    }
+
+    bytes[opcode] += TO_XOR;
+    true
+}
+
+// vmp writes jmp X as push X; ret
+fn jump_back(
+    restored: &mut [u8],
+    payload: &Payload<'_>,
+    push: &Instruction,
+    decoded: &BTreeMap<u64, Instruction>,
+    dead: &BTreeMap<u64, bool>,
+    landings: &HashSet<u64>,
+    returns: &HashMap<u64, Instruction>,
+) -> Option<Range<u64>> {
+    (push.mnemonic() == Mnemonic::Push).then_some(())?;
+
+    let mut at = push.next_ip();
+    let last = loop {
+        (!landings.contains(&at)).then_some(())?;
+        let insn = decoded.get(&at)?;
+        match dead.get(&at) {
+            Some(true) => at = insn.next_ip(),
+            _ => break insn,
+        }
+    };
+    let ret = returns.get(&at).unwrap_or(last);
+    (ret.mnemonic() == Mnemonic::Ret && ret.op_count() == 0).then_some(())?;
+
+    let indirect = match payload.bits {
+        64 => Code::Jmp_rm64,
+        _ => Code::Jmp_rm32,
+    };
+    let jump = match push.code() {
+        Code::Push_r64 | Code::Push_r32 => {
+            Instruction::with1(indirect, push.op0_register()).ok()?
+        }
+        Code::Push_rm64 | Code::Push_rm32 => {
+            let mut jump = *push;
+            jump.set_code(indirect);
+            jump
+        }
+        Code::Pushd_imm32 => near_jump(payload.bits, u64::from(push.immediate32()))?,
+        _ => return None,
+    };
+
+    let mut encoder = Encoder::new(payload.bits);
+    encoder.encode(&jump, push.ip()).ok()?;
+    let encoded = encoder.take_buffer();
+
+    let base = payload.base();
+    let room = rva_range(base, push)?.start..rva_range(base, last)?.end;
+    (encoded.len() <= room.len()).then_some(())?;
+    let bytes = restored.get_mut(room)?;
+    bytes[..encoded.len()].copy_from_slice(&encoded);
+    nop_fill(&mut bytes[encoded.len()..]);
+    Some(push.ip()..last.next_ip())
+}
+
+// vmp parks lone rets in import spare bytes
+fn returns_at(payload: &Payload<'_>, insn: &Instruction) -> Option<Instruction> {
+    (insn.flow_control() == FlowControl::UnconditionalBranch && is_near_immediate(insn))
+        .then_some(())?;
+    let target = insn.near_branch_target();
+    let ret = decode_at(payload.image, payload.base(), payload.bits, target)?;
+    (ret.mnemonic() == Mnemonic::Ret && ret.len() <= insn.len()).then_some(ret)
+}
+
+// random bytes after an entry jmp desync a linear decode
+fn jump_targets(image: &[u8], code: &[Range<usize>], payload: &Payload<'_>) -> Vec<(usize, usize)> {
+    let base = payload.base();
+    code.iter()
+        .flat_map(|range| range.clone())
+        .filter(|site| image.get(*site) == Some(&JUMP_REL32))
+        .filter_map(|site| Some((site, rel32_target(image, site)?)))
+        .filter(|(_, target)| payload.contains(base + *target as u64))
+        .collect()
+}
+
+// sdk regions start mid-function
+struct Reached {
+    jumps: HashMap<usize, Option<i64>>, // pushed before it
+    machines: BTreeSet<usize>,
+}
+
+// data pointers may point at data in code (vb6, delphi)
+fn reached_jumps(
+    payload: &Payload<'_>,
+    code: &[Range<usize>],
+    named: &[usize],
+) -> (Reached, Reached) {
+    let image = payload.image;
+    let base = payload.base();
+    let width = payload.bits as usize / 8;
+    let in_code = |rva: usize| code.iter().any(|range| range.contains(&rva));
+
+    let pointed: Vec<usize> = (0..payload.start())
+        .step_by(width)
+        .filter(|at| !in_code(*at))
+        .filter_map(|at| {
+            let raw = image.get(at..at + width)?;
+            let value = raw
+                .iter()
+                .rev()
+                .fold(0u64, |value, byte| value << 8 | u64::from(*byte));
+            usize::try_from(value.checked_sub(base)?).ok()
+        })
+        .collect();
+
+    let named_only = walk_program(payload, &in_code, named.iter().copied());
+    let any_root = walk_program(payload, &in_code, named.iter().chain(&pointed).copied());
+    (named_only, any_root)
+}
+
+fn walk_program(
+    payload: &Payload<'_>,
+    in_code: &dyn Fn(usize) -> bool,
+    roots: impl Iterator<Item = usize>,
+) -> Reached {
+    let image = payload.image;
+    let base = payload.base();
+    let none = BTreeSet::new();
+    let mut work: Vec<(usize, bool, Option<i64>)> = roots.map(|rva| (rva, true, Some(0))).collect();
+
+    let mut seen = HashSet::new();
+    let mut reached = Reached {
+        jumps: HashMap::new(),
+        machines: BTreeSet::new(),
+    };
+    while let Some((at, starts, depth)) = work.pop() {
+        if !in_code(at) || !seen.insert(at) {
+            continue;
+        }
+        if starts {
+            match payload.entry_kind(base + at as u64) {
+                EntryKind::Code => {}
+                EntryKind::Machine => {
+                    reached.machines.extend(gate_behind(payload, at));
+                    continue;
+                }
+                EntryKind::Api | EntryKind::Unknown => continue,
+            }
+        }
+        let Some(insn) = decode_at(image, base, payload.bits, base + at as u64) else {
+            continue;
+        };
+        let moved = stack_moved(&insn, payload.bits).or_else(|| probed_frame(image, at, &insn));
+        let depth = depth.and_then(|depth| Some(depth + moved?));
+        let next = (at + insn.len(), false, depth);
+        let target = is_near_immediate(&insn)
+            .then(|| usize::try_from(insn.near_branch_target().checked_sub(base)?).ok())
+            .flatten();
+
+        match insn.flow_control() {
+            FlowControl::Next => work.push(next),
+            FlowControl::ConditionalBranch => {
+                work.extend(
+                    target
+                        .map(|target| (target, false, depth))
+                        .into_iter()
+                        .chain([next]),
+                );
+            }
+            FlowControl::UnconditionalBranch => match target {
+                Some(target) if payload.contains(base + target as u64) => {
+                    let pushed = depth.filter(|depth| *depth <= 0).map(|depth| -depth);
+                    reached.jumps.insert(at, pushed);
+                }
+                Some(target) => work.push((target, true, Some(0))),
+                None => {}
+            },
+            FlowControl::Call | FlowControl::IndirectCall
+                if payload.calls_noreturn(&insn, &none, 0, false) =>
+            {
+                work.extend(
+                    target
+                        .filter(|target| !payload.contains(base + *target as u64))
+                        .map(|target| (target, true, Some(0))),
+                );
+            }
+            FlowControl::Call => match target {
+                Some(target) if payload.contains(base + target as u64) => {
+                    let back = payload.returns_into_program(&insn);
+                    work.extend(back.map(|back| ((back - base) as usize, false, depth)));
+                }
+                _ => work.extend(
+                    target
+                        .map(|target| (target, true, Some(0)))
+                        .into_iter()
+                        .chain([next]),
+                ),
+            },
+            FlowControl::IndirectCall => work.push(next),
+            _ => {}
+        }
+    }
+    reached
+}
+
+fn gate_behind(payload: &Payload<'_>, start: usize) -> Option<usize> {
+    let base = payload.base();
+    let mut at = base + start as u64;
+    for _ in 0..PROLOGUE_INSNS {
+        let insn = decode_at(payload.image, base, payload.bits, at)?;
+        match insn.flow_control() {
+            FlowControl::Next => at = insn.next_ip(),
+            FlowControl::UnconditionalBranch | FlowControl::Call if is_near_immediate(&insn) => {
+                let target = insn.near_branch_target();
+                let gate = payload.contains(target) && payload.enters_machine(target);
+                return gate.then(|| (target - base) as usize);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+// entry jmps sit where the program refers to the function
+fn referenced(payload: &Payload<'_>, sites: &HashSet<usize>, named: &[usize]) -> HashSet<usize> {
+    let program = &payload.image[..payload.start()];
+    let base = payload.base();
+    let width = payload.bits as usize / 8;
+    let (Some(&low), Some(&high)) = (sites.iter().min(), sites.iter().max()) else {
+        return HashSet::new();
+    };
+
+    let mut found: HashSet<usize> = named
+        .iter()
+        .copied()
+        .filter(|rva| sites.contains(rva))
+        .collect();
+    let mut note = |rva: usize| {
+        if (low..=high).contains(&rva) && sites.contains(&rva) {
+            found.insert(rva);
+        }
+    };
+    for at in 0..program.len() {
+        let pointer = program.get(at..at + width).map(|raw| {
+            raw.iter()
+                .rev()
+                .fold(0u64, |value, byte| value << 8 | u64::from(*byte))
+        });
+        if let Some(rva) = pointer.and_then(|value| usize::try_from(value.checked_sub(base)?).ok())
+        {
+            note(rva);
+        }
+        if program[at] == CALL_REL32 {
+            rel32_target(program, at).map(&mut note);
+        }
+
+        let rip_lea = payload.bits == 64
+            && matches!(program[at], REX_W | REX_WR)
+            && program.get(at + 1) == Some(&LEA)
+            && program
+                .get(at + 2)
+                .is_some_and(|modrm| modrm & MODRM_DISP32_MASK == MODRM_DISP32);
+        if rip_lea {
+            relative(program, at + 3, at + RIP_LEA_LEN).map(&mut note);
+        }
+    }
+    found
 }
 
 fn pushes_or_pops(mnemonic: Mnemonic) -> bool {
@@ -414,147 +1172,21 @@ fn pushes_or_pops(mnemonic: Mnemonic) -> bool {
     )
 }
 
-fn step_stack(insn: &Instruction, bits: u32, into_stub: bool) -> Option<i64> {
-    let into_rsp =
-        insn.op0_kind() == OpKind::Register && insn.op0_register().full_register() == Register::RSP;
-    let calls = matches!(
-        insn.flow_control(),
-        FlowControl::Call | FlowControl::IndirectCall
-    );
-    if into_stub || (calls && bits == 32) {
-        return None; // a stub may take a pushed slot, a 32-bit callee its arguments
-    }
-
-    match insn.mnemonic() {
-        Mnemonic::Leave
-        | Mnemonic::Enter
-        | Mnemonic::Pusha
-        | Mnemonic::Pushad
-        | Mnemonic::Popa
-        | Mnemonic::Popad => return None,
-        Mnemonic::Pop if into_rsp => return None,
-        mnemonic if pushes_or_pops(mnemonic) => {
-            return Some(i64::from(insn.stack_pointer_increment()));
-        }
-        Mnemonic::Lea if insn.memory_base().full_register() == Register::RSP => {
-            let simple = insn.memory_index() == Register::None;
-            return match into_rsp && simple {
-                true => Some(signed(insn.memory_displacement64(), bits)),
-                false => None,
-            };
-        }
-        _ => {}
-    }
-
-    let as_value = (0..insn.op_count()).any(|index| {
-        insn.op_kind(index) == OpKind::Register
-            && insn.op_register(index).full_register() == Register::RSP
-    });
-    if !as_value {
-        return Some(0);
-    }
-
-    let by = is_immediate(insn.op1_kind()).then(|| signed(insn.immediate(1), bits));
-
-    match (insn.mnemonic(), into_rsp, by) {
-        (Mnemonic::Sub, true, Some(amount)) => Some(-amount),
-        (Mnemonic::Add, true, Some(amount)) => Some(amount),
-        _ => None,
-    }
-}
-
-fn stack_offsets(
-    insns: &BTreeMap<u64, Instruction>,
-    succ: &BTreeMap<u64, Vec<u64>>,
-    entry: u64,
-    bits: u32,
-    payload: &Payload<'_>,
-) -> Option<BTreeMap<u64, i64>> {
-    let mut offset: BTreeMap<u64, i64> = BTreeMap::new();
-    let mut work = vec![(entry, 0i64)];
-
-    while let Some((at, delta)) = work.pop() {
-        if let Some(&seen) = offset.get(&at) {
-            if seen != delta {
-                return None;
-            }
-            continue;
-        }
-
-        let insn = insns.get(&at)?;
-        offset.insert(at, delta);
-        let moved = step_stack(insn, bits, payload.calls_in(insn))?;
-        let next = delta.checked_add(moved)?;
-
-        for target in succ.get(&at)?.iter() {
-            work.push((*target, next));
-        }
-    }
-
-    Some(offset)
-}
-
-#[derive(Clone, Copy)]
-enum Slot {
-    Scratch(u128), // window bytes below entry sp
-    Elsewhere,     // caller frame or deeper
-    Unknown,
-}
-
-fn slot(memory: &iced_x86::UsedMemory, insn: &Instruction, delta: i64, bits: u32) -> Slot {
-    let mnemonic = insn.mnemonic();
-    if pushes_or_pops(mnemonic)
-        || matches!(mnemonic, Mnemonic::Call | Mnemonic::Enter | Mnemonic::Leave)
-    {
-        return Slot::Unknown;
-    }
-    if memory.base().full_register() != Register::RSP || memory.index() != Register::None {
-        return Slot::Unknown;
-    }
-
-    let Ok(size) = i64::try_from(memory.memory_size().size()) else {
-        return Slot::Unknown;
-    };
-    let Some(start) = delta.checked_add(signed(memory.displacement(), bits)) else {
-        return Slot::Unknown;
-    };
-    let Some(end) = start.checked_add(size.max(1)) else {
-        return Slot::Unknown;
-    };
-
-    if start >= 0 || end <= -STACK_WINDOW {
-        return Slot::Elsewhere;
-    }
-    if start < -STACK_WINDOW || end > 0 || !(1..=16).contains(&size) {
-        return Slot::Unknown;
-    }
-
-    let Ok(first) = u32::try_from(start + STACK_WINDOW) else {
-        return Slot::Unknown;
-    };
-
-    let span = (1u128 << size) - 1;
-    Slot::Scratch(span << first)
-}
-
-fn effect(
-    insn: &Instruction,
-    factory: &mut InstructionInfoFactory,
-    bits: u32,
-    delta: Option<i64>,
-) -> Effect {
+// vmp junk never writes memory
+fn effect(insn: &Instruction, factory: &mut InstructionInfoFactory) -> Effect {
     let info = factory.info(insn);
     let mut reads = [0u8; GPR_COUNT];
     let mut defs = [0u8; GPR_COUNT];
     let mut kills = [0u8; GPR_COUNT];
-    let mut keep = false;
+    let mut keep = info
+        .used_memory()
+        .iter()
+        .any(|memory| writes_access(memory.access()));
 
     for used in info.used_registers() {
         let register = used.register();
         let Some((index, bytes)) = gpr_bytes(register) else {
-            if writes_access(used.access()) {
-                keep = true; // xmm, segments: not modelled
-            }
+            keep |= writes_access(used.access()); // xmm, segments
             continue;
         };
         if reads_access(used.access()) {
@@ -567,51 +1199,18 @@ fn effect(
             }
             OpAccess::CondWrite | OpAccess::ReadCondWrite => {
                 defs[index] |= bytes;
-                reads[index] |= read_mask(register); // cmov, bsf: old value may survive
+                reads[index] |= read_mask(register); // cmov, bsf keep the old value
             }
             _ => {}
         }
     }
 
-    let calls = matches!(
+    if matches!(
         insn.flow_control(),
         FlowControl::Call | FlowControl::IndirectCall
-    );
-    if calls {
+    ) {
         reads = [ALL_BYTES; GPR_COUNT]; // ltcg callees take args in any register
     }
-
-    let mut reads_stack = 0u128;
-    let mut defs_stack = 0u128;
-    let mut kills_stack = 0u128;
-    let mut loose_write = false;
-    for memory in info.used_memory() {
-        let found = delta.map_or(Slot::Unknown, |delta| slot(memory, insn, delta, bits));
-        if reads_access(memory.access()) {
-            match found {
-                Slot::Scratch(mask) => reads_stack |= mask,
-                Slot::Elsewhere => {}
-                Slot::Unknown => reads_stack = WHOLE_STACK,
-            }
-        }
-        if writes_access(memory.access()) {
-            match found {
-                Slot::Scratch(mask) => {
-                    defs_stack |= mask;
-                    if matches!(memory.access(), OpAccess::Write | OpAccess::ReadWrite) {
-                        kills_stack |= mask;
-                    }
-                }
-                _ => loose_write = true, // visible to caller, or unplaceable
-            }
-        }
-    }
-
-    if calls {
-        reads_stack = WHOLE_STACK;
-    }
-
-    keep |= loose_write || side_effect(insn);
 
     Effect {
         reads,
@@ -619,10 +1218,7 @@ fn effect(
         kills,
         reads_flags: insn.rflags_read() & STATUS_RFLAGS,
         writes_flags: insn.rflags_modified() & STATUS_RFLAGS,
-        reads_stack,
-        defs_stack,
-        kills_stack,
-        keep,
+        keep: keep || side_effect(insn),
     }
 }
 
@@ -642,20 +1238,6 @@ fn writes_access(access: OpAccess) -> bool {
 
 fn side_effect(insn: &Instruction) -> bool {
     match insn.flow_control() {
-        FlowControl::Call
-        | FlowControl::IndirectCall
-        | FlowControl::Return
-        | FlowControl::IndirectBranch
-        | FlowControl::ConditionalBranch
-        | FlowControl::Interrupt
-        | FlowControl::Exception
-        | FlowControl::XbeginXabortXend => true,
-        FlowControl::Next | FlowControl::UnconditionalBranch
-            if matches!(insn.mnemonic(), Mnemonic::Xchg | Mnemonic::Xadd) =>
-        {
-            insn.has_lock_prefix()
-                || (0..insn.op_count()).any(|index| insn.op_kind(index) == OpKind::Memory)
-        }
         FlowControl::Next | FlowControl::UnconditionalBranch => {
             pushes_or_pops(insn.mnemonic())
                 || matches!(
@@ -668,6 +1250,8 @@ fn side_effect(insn: &Instruction) -> bool {
                         | Mnemonic::Syscall
                         | Mnemonic::Sysenter
                         | Mnemonic::Hlt
+                        | Mnemonic::Div
+                        | Mnemonic::Idiv
                         | Mnemonic::Fldcw
                         | Mnemonic::Ldmxcsr
                         | Mnemonic::Fninit
@@ -678,8 +1262,10 @@ fn side_effect(insn: &Instruction) -> bool {
                         | Mnemonic::Fldenv
                         | Mnemonic::Frstor
                 )
-                || insn.rflags_modified() & UNTRACKED_FLAGS != 0
-        } // df and if outlive the function
+                || insn.has_lock_prefix()
+                || insn.rflags_modified() & UNTRACKED_FLAGS != 0 // df and if outlive the function
+        }
+        _ => true,
     }
 }
 
@@ -689,7 +1275,7 @@ fn gpr_bytes(register: Register) -> Option<(usize, u8)> {
     }
 
     let mask = match register.size() {
-        4 => ALL_BYTES, // 32-bit write defines all eight bytes
+        4 => ALL_BYTES, // 32-bit write zeroes the top
         _ => read_mask(register),
     };
     Some((register.full_register().number(), mask))
@@ -714,37 +1300,19 @@ fn is_high8(register: Register) -> bool {
     )
 }
 
-fn exit_live(insn: &Instruction) -> Live {
-    let stack = match insn.flow_control() {
-        FlowControl::Return => 0, // frame below entry sp dead at ret
-        _ => WHOLE_STACK,
-    };
-
-    Live {
-        regs: [ALL_BYTES; GPR_COUNT], // any exit may read anything: no calling convention assumed
-        flags: STATUS_RFLAGS,
-        stack,
-    }
-}
-
-fn exit_state(
-    at: u64,
-    insns: &BTreeMap<u64, Instruction>,
-    succ: &BTreeMap<u64, Vec<u64>>,
-    live_in: &BTreeMap<u64, Live>,
-) -> Live {
+fn exit_state(at: u64, succ: &BTreeMap<u64, Vec<u64>>, live_in: &BTreeMap<u64, Live>) -> Live {
     let targets = &succ[&at];
-    let mut state = Live::default();
     if targets.is_empty() {
-        state = exit_live(&insns[&at]);
+        return ALL_LIVE;
     }
+
+    let mut state = Live::default();
     for target in targets {
-        let incoming = live_in[target];
+        let incoming = live_in.get(target).copied().unwrap_or(ALL_LIVE); // not decoded
         for index in 0..GPR_COUNT {
             state.regs[index] |= incoming.regs[index];
         }
         state.flags |= incoming.flags;
-        state.stack |= incoming.stack;
     }
     state
 }
@@ -754,7 +1322,7 @@ fn kept(effect: &Effect, out: &Live) -> bool {
         return true;
     }
     let defs_live = (0..GPR_COUNT).any(|index| effect.defs[index] & out.regs[index] != 0);
-    defs_live || effect.writes_flags & out.flags != 0 || effect.defs_stack & out.stack != 0
+    defs_live || effect.writes_flags & out.flags != 0
 }
 
 fn liveness(
@@ -766,8 +1334,8 @@ fn liveness(
 
     loop {
         let mut changed = false;
-        for (&at, _) in insns.iter().rev() {
-            let out = exit_state(at, insns, succ, &live_in);
+        for &at in insns.keys().rev() {
+            let out = exit_state(at, succ, &live_in);
             let effect = &effects[&at];
 
             let mut state = out;
@@ -778,8 +1346,6 @@ fn liveness(
                 }
                 state.flags &= !effect.writes_flags;
                 state.flags |= effect.reads_flags;
-                state.stack &= !effect.kills_stack;
-                state.stack |= effect.reads_stack;
             }
 
             if state != live_in[&at] {

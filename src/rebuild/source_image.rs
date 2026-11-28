@@ -2,9 +2,9 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::ops::Range;
 
+use super::RegionProtection;
 use super::layout::sections_by_rva;
 use super::{DiskImage, IMAGE_SCN_CNT_CODE, PAGE_SIZE, SECTION_HEADER_SIZE, align_up};
-use super::{EntryPointRva, RegionProtection};
 use crate::packers::unpack;
 use crate::pe::DOS_LFANEW_OFFSET;
 use crate::pe::DOS_MAGIC;
@@ -15,7 +15,7 @@ use crate::pe::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, 
 use crate::pe::{PE32_MAGIC, PE32_PLUS_MAGIC};
 use crate::pe::{PeKind, PeModel};
 use crate::pe::{SECTION_CHARACTERISTICS_OFFSET, SECTION_VIRTUAL_SIZE_OFFSET};
-use crate::unpack::{FreshCopy, HeaderSource, Origin, PackerFindings, Unpacked};
+use crate::unpack::{HeaderSource, Origin, PackerFindings, Unpacked};
 use crate::{AppError, AppResult};
 
 const MAX_DISK_HEADERS: usize = 1024 * 1024;
@@ -25,7 +25,6 @@ pub(super) struct Source<'a> {
     pub(super) disk_headers_used: bool,
     pub(super) salvaged_headers: bool,
     pub(super) packer: Option<PackerFindings>,
-    pub(super) fresh: Option<FreshCopy>,
     pub(super) patched_sections: usize,
 }
 
@@ -38,7 +37,6 @@ pub(super) struct Protections<'a> {
 pub(super) struct Resolution<'a> {
     pub(super) source: Source<'a>,
     pub(super) fallback: Option<Fallback<'a>>,
-    pub(super) started_entry: Option<EntryPointRva>, // where a copy the packer started stopped
 }
 
 pub(super) struct Fallback<'a> {
@@ -77,30 +75,18 @@ pub(super) fn resolve_source_bytes<'a>(
         exports: process.exports,
         memory: process.memory,
         disk: OnceCell::new(),
-        start_at_entry: process.start_at_entry,
-        at_entry: OnceCell::new(),
     };
 
-    let unpacked = unpack(&image, &origin);
-    let started_entry = origin
-        .at_entry
-        .get()
-        .and_then(Option::as_ref)
-        .and_then(|start| start.as_ref().ok())
-        .map(|start| start.entry);
-
-    match unpacked {
+    match unpack(&image, &origin) {
         Some(Unpacked {
             image: Some(rebuilt),
             findings,
-            fresh,
         }) => {
             let source = Source {
                 bytes: Cow::Owned(rebuilt),
                 disk_headers_used: captured.disk_headers_used,
                 salvaged_headers: captured.salvaged_headers,
                 packer: Some(findings.clone()),
-                fresh,
                 patched_sections: 0,
             };
             let fallback = Fallback { captured, findings };
@@ -108,7 +94,6 @@ pub(super) fn resolve_source_bytes<'a>(
             Ok(Resolution {
                 source,
                 fallback: Some(fallback),
-                started_entry,
             })
         }
         detected => Ok(Resolution {
@@ -118,7 +103,6 @@ pub(super) fn resolve_source_bytes<'a>(
                 detected.map(|unpacked| unpacked.findings),
             )?,
             fallback: None,
-            started_entry,
         }),
     }
 }
@@ -141,7 +125,6 @@ fn captured_source<'a>(
         disk_headers_used: captured.disk_headers_used,
         salvaged_headers: captured.salvaged_headers,
         packer,
-        fresh: None,
         patched_sections: patches.sections,
     })
 }
@@ -202,9 +185,7 @@ fn restore_dos_header(bytes: Cow<'_, [u8]>, nt_offset: usize) -> Cow<'_, [u8]> {
 }
 
 fn detection_only(mut findings: PackerFindings) -> PackerFindings {
-    findings
-        .report
-        .refuse_image("the unpacked image could not be rebuilt");
+    findings.report.refuse_image("rebuild_failed");
     findings
 }
 

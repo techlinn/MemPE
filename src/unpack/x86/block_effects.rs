@@ -144,8 +144,6 @@ impl Probe<'_> {
         (trials.len() >= MIN_CLEAN_STATES).then_some(trials)
     }
 
-    // after each instruction: whether every state that got there has no more registers changed
-    // than one instruction can change (cpuid's four)
     pub(crate) fn settled(&self, code: &[Instruction]) -> Vec<bool> {
         let mut settled = vec![true; code.len()];
         for state in 0..STATES {
@@ -310,7 +308,7 @@ fn filled_stack(state: u64) -> Option<(&'static FilledStack, Xorshift)> {
                 }
             })
             .collect()
-    }); // the same for every probe: filled once
+    });
     let stack = stacks.get(usize::try_from(state).ok()?)?;
     Some((stack, Xorshift(stack.random.0)))
 }

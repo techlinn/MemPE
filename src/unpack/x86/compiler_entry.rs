@@ -17,7 +17,7 @@ const MSVC_STUB_X86: &str = hex("E8 ?? ?? ?? ?? E9 ?? ?? ?? ??");
 const MSVC_JUMP_X64: usize = 13; // to __scrt_common_main_seh
 const MSVC_JUMP_X86: usize = 5;
 const MSVC_MAIN_REACH: usize = 0x400;
-// _DllMainCRTStartup: seed the cookie on process attach, then dllmain_dispatch
+// _DllMainCRTStartup
 const MSVC_DLL_ENTRY_X64: &str = hex(concat!(
     "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 49 8B F8 8B DA 48 8B F1 83 FA 01 75 05 ",
     "E8 ?? ?? ?? ?? 4C 8B C7 8B D3 48 8B CE 48 8B 5C 24 30 48 8B 74 24 38 48 83 C4 20 5F ",
@@ -31,7 +31,6 @@ const MSVC_DLL_ENTRY_X86: &str = hex(concat!(
 ));
 const MSVC_DLL_CALL_X86: usize = 9;
 const MSVC_DLL_DISPATCH_X86: usize = 0x17;
-// the names __scrt_common_main_seh, linked into every msvc exe, imports from the ucrt
 pub(crate) const MSVC_STARTUP_IMPORTS: &[&str] = &[
     "_cexit",
     "_c_exit",
@@ -147,7 +146,6 @@ fn msvc_dll_entry(bytes: &[u8], code: &[Range<usize>], x64: bool) -> Search<usiz
     }))
 }
 
-// the function the startup stub at entry calls first, when it seeds msvc's security cookie
 fn cookie_initialiser(bytes: &[u8], entry: usize, x64: bool) -> Option<usize> {
     let (stub, call) = match x64 {
         true => (MSVC_ENTRY_X64, MSVC_CALL_X64),
@@ -159,7 +157,6 @@ fn cookie_initialiser(bytes: &[u8], entry: usize, x64: bool) -> Option<usize> {
     sets_cookie(bytes, initialiser, x64).then_some(initialiser)
 }
 
-// pattern, the cookie call in it, then the branch on to main or dllmain_dispatch
 fn startup_stub(x64: bool, dll: bool) -> (&'static str, usize, usize) {
     match (x64, dll) {
         (true, false) => (MSVC_ENTRY_X64, MSVC_CALL_X64, MSVC_JUMP_X64),
@@ -169,7 +166,6 @@ fn startup_stub(x64: bool, dll: bool) -> (&'static str, usize, usize) {
     }
 }
 
-// the startup stub as msvc links it at entry: seed the cookie, then go on to main or dllmain_dispatch
 pub(crate) fn msvc_startup_stub(
     entry: usize,
     initialiser: usize,
@@ -183,14 +179,12 @@ pub(crate) fn msvc_startup_stub(
         .map(|token| u8::from_str_radix(token, 16).unwrap_or_default()) // ?? is a rel32 byte
         .collect();
 
-    // a target before entry wraps, and set_rel32_target's i64 cast makes it negative again
     let from_entry = |target: usize| target.wrapping_sub(entry);
     set_rel32_target(&mut stub, call, from_entry(initialiser))?;
     set_rel32_target(&mut stub, onward, from_entry(main))?;
     Some(stub)
 }
 
-// the import slots msvc's startup calls, when the entry point is its mainCRTStartup
 pub(crate) fn msvc_startup_slots(bytes: &[u8], entry: usize, x64: bool, base: usize) -> Vec<usize> {
     let jump = if x64 { MSVC_JUMP_X64 } else { MSVC_JUMP_X86 };
     let Some(main) =

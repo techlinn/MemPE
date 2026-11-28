@@ -9,7 +9,6 @@ mod overlay;
 mod sections;
 mod source_image;
 
-use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
@@ -44,11 +43,11 @@ use crate::pe::{
     IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA,
 };
 use crate::unpack::tables::tls_callbacks;
-use crate::unpack::{FreshCopy, PackerFindings, PackerImports, PackerReport, Part, State};
+use crate::unpack::{PackerFindings, PackerImports, PackerReport, Part, State};
 use crate::{AppError, AppResult};
 
-const HANDED_OVER: &str = "the first program instruction the packer handed control to; windows did not call it, so it is not confirmed";
-const ENTERED_BY_WINDOWS: &str = "where windows entered the program when mempe started it";
+const HANDED_OVER: &str = "packer_handover";
+const ENTERED_BY_WINDOWS: &str = "loader_entered";
 
 pub(super) fn output_too_large(what: &str, size: usize) -> AppError {
     AppError::new(format!(
@@ -77,7 +76,6 @@ pub(crate) struct RebuiltFile {
     pub(crate) bytes: Vec<u8>,
     pub(crate) kind: PeKind,
     pub(crate) info: RebuildInfo,
-    pub(crate) fresh: Option<FreshCopy>,
 }
 
 #[derive(Default)]
@@ -124,13 +122,9 @@ pub(crate) fn rebuild(
         regions: captured.regions,
         page_flags: captured.page_flags,
     };
-    let Resolution {
-        source,
-        fallback,
-        started_entry,
-    } = resolve_source_bytes(captured.memory, evidence, captured.base, disk, process)?;
-    let entry_point = entry_point.or(started_entry);
-    let build = |source| rebuild_with_fresh(source, captured, process.exports, entry_point);
+    let Resolution { source, fallback } =
+        resolve_source_bytes(captured.memory, evidence, captured.base, disk, process)?;
+    let build = |source| rebuild_source(source, captured, process.exports, entry_point);
 
     build(source).or_else(|error| {
         let Some(fallback) = fallback else {
@@ -142,63 +136,12 @@ pub(crate) fn rebuild(
         };
 
         if let Some(report) = &mut rebuilt.info.packer {
-            report
-                .notes
-                .push(format!("the unpacked image did not rebuild: {error}"));
+            report.fact("unpacked_rebuild", format!("failed:{error}"));
         }
         Ok(rebuilt)
     })
 }
 
-fn rebuild_with_fresh(
-    mut source: Source<'_>,
-    captured: Captured<'_>,
-    exports: &ExportIndex,
-    entry_point: Option<EntryPointRva>,
-) -> AppResult<RebuiltFile> {
-    let fresh = source.fresh.take().map(|fresh| {
-        let copy = Source {
-            bytes: Cow::Owned(fresh.bytes),
-            disk_headers_used: source.disk_headers_used,
-            salvaged_headers: source.salvaged_headers,
-            packer: source.packer.clone(),
-            fresh: None,
-            patched_sections: source.patched_sections,
-        };
-        (copy, fresh.changed, fresh.left_in_entry_section)
-    });
-
-    let rebuild = |source| rebuild_source(source, captured, exports, entry_point);
-
-    let mut rebuilt = rebuild(source)?;
-    match fresh.map(|(copy, changed, left)| (rebuild(copy), changed, left)) {
-        Some((Ok(image), changed, left)) => {
-            if let Some(report) = rebuilt.info.packer.as_mut().filter(|_| left > 0) {
-                report.notes.push(format!(
-                    "the fresh copy keeps the entry point's section as it ran ({left} changed bytes there were not reset)"
-                ));
-            }
-            rebuilt.fresh = Some(FreshCopy {
-                bytes: image.bytes,
-                changed,
-                left_in_entry_section: left,
-            });
-        }
-        Some((Err(error), _, _)) => {
-            if let Some(report) = &mut rebuilt.info.packer {
-                report
-                    .notes
-                    .push(format!("the fresh copy did not rebuild: {error}"));
-            }
-        }
-        None => {}
-    }
-
-    Ok(rebuilt)
-}
-
-// the packer's own records beat what launch mode saw, and windows entering the program beats a
-// compiler signature; a disagreement with the signature is reported
 fn choose_entry_point(
     entry_point: Option<EntryPointRva>,
     image: &PeImage<'_>,
@@ -210,7 +153,7 @@ fn choose_entry_point(
         .and_then(|packer| packer.report.entry_state());
     let entry_ran_in_packer = packer
         .as_ref()
-        .is_some_and(|packer| packer.report.mentions(Part::EntryCode)); // virtualized: no native stop is the entry
+        .is_some_and(|packer| packer.report.mentions(Part::EntryCode));
     let entry_point = entry_point
         .filter(|entry| match packer_entry {
             Some(state) if state == State::Restored || entry_ran_in_packer => !entry.is_observed(),
@@ -237,10 +180,12 @@ fn choose_entry_point(
         findings
             .report
             .restored_with(Part::EntryPoint, ENTERED_BY_WINDOWS);
-        findings.report.notes.push(format!(
-            "windows entered the program at 0x{:08X}, not at the 0x{inferred:08X} its startup code pointed to; the address windows entered was used",
-            entry.get()
-        ));
+        findings
+            .report
+            .fact("entry_observed", format!("{:#x}", entry.get()));
+        findings
+            .report
+            .fact("entry_inferred", format!("{inferred:#x}"));
     }
 
     entry_point
@@ -341,7 +286,6 @@ fn rebuild_source(
 
     Ok(RebuiltFile {
         kind: model.kind,
-        fresh: None,
         info: RebuildInfo {
             counts,
             is_dll: model.is_dll,
@@ -468,16 +412,10 @@ fn resolve_imports(
 
 fn reject_restored_imports(report: &mut PackerReport, kept_some: bool) {
     match kept_some {
-        true => report.partly_failed(
-            Part::Imports,
-            "descriptors the unpacker restored did not validate",
-        ),
+        true => report.partly_failed(Part::Imports, "descriptors_invalid"),
         false => {
             report.withdraw(Part::Imports);
-            report.failed_with(
-                Part::Imports,
-                "the table the unpacker restored did not validate",
-            );
+            report.failed_with(Part::Imports, "table_invalid");
         }
     }
 }

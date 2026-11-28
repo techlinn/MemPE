@@ -354,7 +354,6 @@ impl Cpu<'_> {
                 Some(())
             }
             Mnemonic::Cpuid => {
-                // the program ran on this machine, so this cpu's answer is the one it got
                 let answer =
                     std::arch::x86_64::__cpuid_count(self.gpr[RAX] as u32, self.gpr[RCX] as u32);
                 self.gpr[RAX] = u64::from(answer.eax);

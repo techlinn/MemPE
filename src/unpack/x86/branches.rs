@@ -21,7 +21,6 @@ pub(crate) fn decode_one(bits: u32, code: &[u8], at: u64) -> Option<Instruction>
     (!insn.is_invalid()).then_some(insn)
 }
 
-// every instruction in range, invalid ones included; none for a range outside the image
 pub(crate) fn instructions<'a>(
     image: &'a [u8],
     base: u64,
@@ -46,7 +45,6 @@ pub(crate) fn decode_at(image: &[u8], base: u64, bits: u32, at: u64) -> Option<I
     decode_one(bits, window, at)
 }
 
-// a memory operand at one fixed address, absolute or rip-relative (iced resolves those already)
 pub(crate) fn fixed_address(insn: &Instruction) -> Option<u64> {
     let fixed = insn.op0_kind() == OpKind::Memory
         && matches!(
@@ -57,7 +55,7 @@ pub(crate) fn fixed_address(insn: &Instruction) -> Option<u64> {
     fixed.then(|| insn.memory_displacement64())
 }
 
-// a displacement or immediate as the cpu adds it: 32-bit code sign-extends from bit 31
+// 32-bit code sign-extends from bit 31
 pub(crate) fn signed(value: u64, bits: u32) -> i64 {
     match bits {
         64 => value as i64,

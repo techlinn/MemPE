@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
 use super::BuildFailure;
 use super::disk_file::OverlayOutcome;
@@ -36,7 +35,6 @@ pub(crate) enum ArtifactKind {
 }
 
 impl FileReport {
-    // a module the loader lists that no packer touched: its gaps say nothing about the target
     pub(crate) fn is_plain_module(&self) -> bool {
         matches!(self.role, ArtifactKind::Image)
             && !self.is_main
@@ -121,7 +119,6 @@ pub(crate) struct CaptureCounts {
 
 pub(crate) struct DumpOutcome {
     pub(crate) artifacts: Vec<WrittenFile<FileReport>>,
-    pub(crate) fresh_copies: Vec<PathBuf>,
     pub(crate) failures: Vec<BuildFailure>,
     pub(crate) summary: DumpSummary,
     pub(crate) export_stats: ExportStats,
@@ -147,47 +144,38 @@ impl DumpOutcome {
     pub(crate) fn shortfalls(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if self.stopped_without_packer {
-            lines.push(
-                "no packer was recognised, so mempe stopped at the file's own entry point and a packed file is still packed".to_owned(),
-            );
+            lines.push("no_packer_recognised".to_owned());
         }
 
         match self.selected_images {
-            Some(0) => lines
-                .push("no captured image matched the requested name or base address".to_owned()),
+            Some(0) => lines.push("no_image_matched".to_owned()),
             Some(_) => {}
             None => {
                 if self.capture.main_image_missing {
-                    lines.push("the main image was not in the captured address space".to_owned());
+                    lines.push("main_image_missing".to_owned());
                 } else if !self.main_rebuilt {
-                    lines.push("the main image was not written".to_owned());
+                    lines.push("main_image_not_written".to_owned());
                 }
 
                 if self.dll_failures > 0 {
-                    lines.push(format!(
-                        "{} loaded modules were not captured or not rebuilt",
-                        self.dll_failures
-                    ));
+                    lines.push(format!("modules_failed={}", self.dll_failures));
                 }
             }
         }
 
         if !self.failures.is_empty() {
-            lines.push(format!("{} files were not written", self.failures.len()));
+            lines.push(format!("files_not_written={}", self.failures.len()));
         }
 
         if self.summary.partly_unpacked > 0 {
             lines.push(format!(
-                "{} packed images were not fully restored",
+                "not_fully_restored={}",
                 self.summary.partly_unpacked
             ));
         }
 
         if self.capture.skipped.total() > 0 {
-            lines.push(format!(
-                "{} images were skipped during capture",
-                self.capture.skipped.total()
-            ));
+            lines.push(format!("images_skipped={}", self.capture.skipped.total()));
         }
 
         lines

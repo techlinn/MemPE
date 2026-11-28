@@ -336,8 +336,7 @@ struct Tie {
     modules: Vec<String>,
 }
 
-// a linker writes one descriptor, so one run, per dll: a tied run takes the one dll no other
-// run of the table takes or ties on
+// one descriptor, so one run, per dll
 pub(super) fn settle_runs(
     tables: &mut [Vec<SlotCandidate>],
     width: usize,

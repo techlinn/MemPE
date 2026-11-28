@@ -11,7 +11,6 @@ use crate::pe::{
     IMPORT_DIRECTORY, MAX_IMPORT_DESCRIPTORS, MAX_IMPORTS, MAX_NAME_LENGTH, PeImage, PeKind,
     PeModel, RELOCATION_BLOCK_HEADER, RESERVED_DIRECTORY, RESOURCE_DIRECTORY, Rva,
     SECTION_CHARACTERISTICS_OFFSET, SECTION_COUNT_OFFSET, SECTION_HEADER_SIZE, SectionModel,
-    map_disk_image,
 };
 use crate::unpack::codecs::aplib;
 use crate::unpack::codecs::bitstream::ByteTags;
@@ -24,9 +23,8 @@ use crate::unpack::tables::{
 };
 use crate::unpack::x86::branches::decode_at;
 use crate::unpack::{
-    ImportedFunction, InitialData, ModuleImports, NameHints, Origin, PackerId, PackerImports,
-    PackerReport, Part, Refusal, Step, Unpacked, file_base, find_pattern, find_patterns, hex, need,
-    pattern_at, with_initial_data,
+    ImportedFunction, ModuleImports, NameHints, Origin, PackerId, PackerImports, PackerReport,
+    Part, Refusal, Step, Unpacked, find_pattern, find_patterns, hex, need, pattern_at,
 };
 
 const NAME: PackerId = PackerId::AsPack;
@@ -90,9 +88,8 @@ const APLIB_DEPACKER: &str = hex("B2 80 8A 06 46 88 07 47 02 D2 75 05 8A 16 46 1
 const CALL_SIZE: usize = 5;
 const POSITION_FILTER_TAIL: usize = 6; // 1.x filter stops this short of the end
 const WIPED_RELOCATION: u16 = 0xFFFF; // applied entries wiped
-const REPEATED_PATTERN: Refusal =
-    Refusal("a stub sequence mempe reads from appears more than once");
-const TABLES_DISAGREE: Refusal = Refusal("the stub's two block loops name different tables");
+const REPEATED_PATTERN: Refusal = Refusal("stub_pattern_repeats");
+const TABLES_DISAGREE: Refusal = Refusal("block_tables_disagree");
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum BlockLayout {
@@ -119,9 +116,9 @@ enum BaseFault {
 impl BaseFault {
     fn refusal(self) -> Refusal {
         Refusal(match self {
-            Self::Unconfirmed => "the stub keeps no table field that could confirm its base",
-            Self::Missing => "no stub base that the stub's own fields agree with",
-            Self::Ambiguous => "more than one stub base agrees with the stub's fields",
+            Self::Unconfirmed => "stub_base_unconfirmed",
+            Self::Missing => "stub_base_missing",
+            Self::Ambiguous => "stub_base_ambiguous",
         })
     }
 }
@@ -174,7 +171,6 @@ struct Block {
 
 struct PackedFile<'a> {
     file: Vec<u8>,
-    base: usize,
     disk: PeModel,
     blocks: Vec<Block>,
     codec: Codec,
@@ -194,7 +190,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         .is_some_and(|linked| linked != origin.base);
     let on_disk = |rva: usize| file_u32_at_rva(file.filter(|_| relocated)?, model, rva); // only a moved image changes the field
     let Some((_, stub)) = find_stub(image.bytes(), model, origin.base, &on_disk) else {
-        let reason = "mempe can't restore this ASPack release yet";
+        let reason = "release_unsupported";
         return legacy_release(image.bytes(), model)
             .map(|release| Unpacked::detected_only(NAME, Some(release.to_owned()), reason));
     };
@@ -223,7 +219,6 @@ fn original_code(image: &PeImage<'_>, base: usize) -> Option<Vec<Range<usize>>> 
     )
 }
 
-// the section whose code the entry reaches, when that code opens as an aspack stub does
 fn entered_stub(bytes: &[u8], model: &PeModel, base: usize) -> Option<usize> {
     let mut at = read_u32(bytes, model.entry_point_offset).ok()? as usize;
     for _ in 0..MAX_ENTRY_HOPS {
@@ -487,7 +482,6 @@ fn stub_base(
         .filter(|at| confirmed(&at.wrapping_sub(base_field)))
         .collect();
 
-    // the stub writes the base it runs at: a copy the file already holds is no such write
     let written: Vec<u32> = fields
         .iter()
         .copied()
@@ -521,28 +515,21 @@ fn stub_entry(
         (Some(tail), None) => {
             let pushed = read(tail.checked_add(TAIL_PUSH_OFFSET)?)? as usize;
             match pushed.checked_sub(base) {
-                _ if pushed == 0 => Err(Refusal("the stub had not finished unpacking")), // it writes the entry last
+                _ if pushed == 0 => Err(Refusal("stub_unfinished")),
                 Some(rva) if rva == 0 || in_original(rva) => Ok(rva), // dll without entry: base
-                _ => Err(Refusal(
-                    "the entry point the stub pushes is outside the program",
-                )),
+                _ => Err(Refusal("pushed_entry_outside")),
             }
         }
         (None, None) => {
             let stored = legacy_entry.and_then(read);
             match stored.map(|rva| rva as usize) {
                 Some(rva) if rva == 0 || in_original(rva) => Ok(rva),
-                Some(_) => Err(Refusal("the stored entry point is outside the program")),
-                None => Err(Refusal("the stub's entry point field cannot be read")),
+                Some(_) => Err(Refusal("stored_entry_outside")),
+                None => Err(Refusal("entry_field_unreadable")),
             }
         }
     }
-    .and_then(|rva| {
-        need(
-            u32::try_from(rva).ok(),
-            "the entry point does not fit 32 bits",
-        )
-    });
+    .and_then(|rva| need(u32::try_from(rva).ok(), "entry_over_32_bits"));
 
     Some(entry)
 }
@@ -571,18 +558,18 @@ fn restore(image: &PeImage<'_>, stub: &Stub, origin: &Origin<'_>) -> Step<Unpack
     let resources = return_moved_resources(&mut restored, model, original_end);
     let unflagged = need(
         write_original_headers(&mut restored, model, stub),
-        "the section table the stub keeps could not be written back",
+        "section_table_unwritable",
     )?;
     report.restored(Part::Headers);
     report.record(Part::Resources, resources);
 
     match stub.block_layout {
         BlockLayout::Short => match flags_from_names(&mut restored, original_end) {
-            Some(()) => report.inferred(Part::SectionFlags, "from the section names"),
+            Some(()) => report.inferred(Part::SectionFlags, "section_names"),
             None => report.lost(Part::SectionFlags), // < 2.2
         },
         BlockLayout::Flagged if unflagged != 0 => {
-            report.lost_with(Part::SectionFlags, "the stub keeps none for some sections");
+            report.lost_with(Part::SectionFlags, "stub_keeps_none");
         }
         BlockLayout::Flagged => {}
     }
@@ -603,9 +590,9 @@ fn restore(image: &PeImage<'_>, stub: &Stub, origin: &Origin<'_>) -> Step<Unpack
             let scanned = restore_imports(&mut restored, model, stub, original_end, origin.base);
             match &scanned {
                 Some(PackerImports::Listed(_)) => {
-                    report.inferred(Part::Imports, "address table located by its shape");
+                    report.inferred(Part::Imports, "iat_by_shape");
                 }
-                Some(_) => report.inferred(Part::Imports, "from the filled IAT"),
+                Some(_) => report.inferred(Part::Imports, "filled_iat"),
                 None => report.failed(Part::Imports),
             }
             scanned
@@ -634,28 +621,12 @@ fn restore(image: &PeImage<'_>, stub: &Stub, origin: &Origin<'_>) -> Step<Unpack
     model.clear_directory(&mut restored, BOUND_IMPORT_DIRECTORY);
     model.clear_directory(&mut restored, RESERVED_DIRECTORY); // aspack puts a size in the reserved slot
 
-    let fresh = packed.as_mut().and_then(|packed| {
-        let original = packed.original_image(original_end)?;
-        with_initial_data(
-            image.bytes(),
-            &restored,
-            InitialData {
-                bytes: &original,
-                base: packed.base,
-            },
-            origin.base,
-            original_end,
-            &[],
-        )
-    });
-
-    Unpacked::restored(restored, report, imports, fresh)
+    Unpacked::restored(restored, report, imports)
 }
 
 impl<'a> PackedFile<'a> {
     fn open(file: Vec<u8>, memory: &'a [u8], stub: &Stub) -> Option<Self> {
         let disk = parse_disk_image(&file).ok()?.into_model();
-        let base = file_base(&file, &disk)?;
         let codec = stub.codec?;
         let tables = match codec {
             Codec::Lzx { tables, .. } => memory.get(tables..)?.get(..Tables::SIZE)?,
@@ -663,7 +634,6 @@ impl<'a> PackedFile<'a> {
         };
         let mut packed = Self {
             file,
-            base,
             disk,
             blocks: Vec::new(),
             codec,
@@ -790,24 +760,6 @@ impl<'a> PackedFile<'a> {
                 Some(decoded)
             }
         }
-    }
-
-    fn original_image(&mut self, end: usize) -> Option<Vec<u8>> {
-        let mut image = map_disk_image(&self.file, end)?;
-
-        for index in 0..self.blocks.len() {
-            let Some(size) = self.blocks[index].size else {
-                continue;
-            };
-
-            let rva = self.blocks[index].rva;
-            let decoded = self.original(rva, size)?.to_vec();
-            if let Some(slot) = image.get_mut(rva..rva.saturating_add(decoded.len())) {
-                slot.copy_from_slice(&decoded);
-            }
-        }
-
-        Some(image)
     }
 }
 
@@ -1048,7 +1000,7 @@ fn thunk_tables(
             .max(first_section);
         let mut start = end;
         while read_u32(bytes, start.checked_sub(THUNK_SIZE)?).ok()? != 0 {
-            (start > floor).then_some(())?; // no zero before the table: its start is unknown
+            (start > floor).then_some(())?;
             start = start.checked_sub(THUNK_SIZE)?;
         }
 

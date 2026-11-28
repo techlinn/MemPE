@@ -28,16 +28,6 @@ pub(super) fn read_image(process: HANDLE, base: usize, size: usize) -> Vec<u8> {
     image
 }
 
-pub(super) fn read_whole_image(process: HANDLE, base: usize, size: usize) -> Option<Vec<u8>> {
-    let mut image = vec![0u8; size];
-    let read_all = image
-        .chunks_mut(PAGE_SIZE)
-        .enumerate()
-        .all(|(index, page)| read(process, base + index * PAGE_SIZE, page));
-
-    read_all.then_some(image)
-}
-
 pub(super) fn read_pointer(process: HANDLE, address: usize, kind: PeKind) -> Option<usize> {
     let mut bytes = [0u8; 8];
     let width = kind.pointer_width();
@@ -107,7 +97,7 @@ pub(super) fn protect(
         .map(|()| before)
 }
 
-// a guard is one-shot, so guarded code still runs and is trapped too
+// guard pages are one-shot
 pub(super) fn grants_execute(protection: PAGE_PROTECTION_FLAGS) -> bool {
     let executable =
         PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;

@@ -5,9 +5,9 @@ use std::ops::{Range, RangeInclusive};
 
 use iced_x86::{FlowControl, Instruction};
 
-use super::IAT_SECTION;
 use super::demutation::Payload;
 use super::layout::Layout;
+use super::{IAT_SECTION, THUNK_SECTION};
 use crate::pe::bytes::write_pointer;
 use crate::pe::exports::ExportIndex;
 use crate::pe::{IAT_DIRECTORY, PeKind, PeModel};
@@ -17,11 +17,11 @@ use crate::unpack::x86::branches::{
     CALL_REL32, JUMP_REL32, REL32_LEN, direct_branches, is_near_immediate, rel32_target,
 };
 use crate::unpack::x86::opcodes::{
-    CALL_MODRM, GROUP_FF, INDIRECT_LEN, JUMP_MODRM, MODRM_DISP32, MOV_EAX_MOFFS32, MOV_LOAD, NOP,
-    POP_REG, PUSH_REG, PUSHF, REX_W,
+    CALL_MODRM, GROUP_FF, INDIRECT_LEN, INT3, JUMP_MODRM, MODRM_DISP32, MOV_EAX_MOFFS32, MOV_LOAD,
+    NOP, POP_REG, PUSH_REG, PUSHF, REX_W,
 };
 use crate::unpack::x86::{self, Flow, SEEDS, StubExit, StubRunner, WrappedCall};
-use crate::unpack::{NameHints, Origin, PackerImports};
+use crate::unpack::{NameHints, Origin, PackerImports, PackerReport};
 
 const MAX_STUB_SITES: usize = 200_000;
 const CRT_CONTRACT: &str = "api-ms-win-crt-";
@@ -31,6 +31,7 @@ const REX: RangeInclusive<u8> = 0x40..=0x4F;
 const LOAD_EAX_LEN: usize = 5;
 const REX_LEN: usize = 1;
 const EAX: u8 = 0;
+const THUNK_LEN: usize = 8; // jmp [slot] and two int3
 
 #[derive(Clone)]
 pub(super) struct Import {
@@ -39,6 +40,13 @@ pub(super) struct Import {
     flow: Flow,
     target: u64,
     wrapper: bool, // read through a wrapper in vmp's virtual machine, not a stub
+    thunk: bool,
+}
+
+pub(super) struct Rebuilt {
+    pub(super) imports: PackerImports,
+    pub(super) thunked: usize,
+    pub(super) stranded: usize,
 }
 
 #[derive(Clone)]
@@ -64,20 +72,18 @@ pub(super) enum Why {
 }
 
 impl Why {
-    fn describe(self) -> &'static str {
+    fn key(self) -> &'static str {
         match self {
-            Self::PackerCode => "into the packer's sections outside its stub section",
-            Self::SmallSection => {
-                "into the executable section before the packer's, too small to be taken for its stubs"
-            }
-            Self::Budget => "the emulator ran out of steps on",
-            Self::Unmodelled => "the emulator could not follow",
-            Self::NotAnExport => "leading to an address no captured module exports",
-            Self::NoReading => "with no reading that ends as a stub does",
-            Self::Mixed => "that failed differently from each start tried",
-            Self::Conflict => "with two readings that cannot both be right",
-            Self::Overlap => "sharing bytes with another site",
-            Self::Stray => "the emulator left at once, could not decode, or followed nowhere",
+            Self::PackerCode => "sites_left_packer_code",
+            Self::SmallSection => "sites_left_small_section",
+            Self::Budget => "sites_left_emulator_budget",
+            Self::Unmodelled => "sites_left_unmodelled",
+            Self::NotAnExport => "sites_left_not_an_export",
+            Self::NoReading => "sites_left_no_stub_reading",
+            Self::Mixed => "sites_left_mixed_failures",
+            Self::Conflict => "sites_left_readings_conflict",
+            Self::Overlap => "sites_left_overlap",
+            Self::Stray => "sites_left_stray",
         }
     }
 }
@@ -103,22 +109,24 @@ impl Unresolved {
         self.counts.contains_key(&Why::PackerCode)
     }
 
-    pub(super) fn describe(&self) -> Vec<String> {
-        let mut lines: Vec<String> = self
-            .counts
-            .iter()
-            .map(|(why, count)| format!("{count} calls and jumps {}", why.describe()))
-            .collect();
-        if self.truncated {
-            lines.push(format!("only the first {MAX_STUB_SITES} sites were read"));
+    pub(super) fn is_empty(&self) -> bool {
+        self.counts.is_empty() && !self.truncated
+    }
+
+    pub(super) fn describe(&self, report: &mut PackerReport) {
+        for (why, count) in &self.counts {
+            report.fact(why.key(), count);
         }
-        lines
+
+        if self.truncated {
+            report.fact("sites_read_max", MAX_STUB_SITES);
+        }
     }
 }
 
 pub(super) struct Found {
     pub(super) resolved: Vec<Import>,
-    pub(super) virtualized: Vec<u64>, // apis only virtualized code calls: no site to patch
+    pub(super) virtualized: Vec<u64>,
     pub(super) vm_entries: BTreeSet<usize>,
     linked: HashSet<String>,
     pub(super) unresolved: Unresolved,
@@ -126,11 +134,31 @@ pub(super) struct Found {
     pub(super) placed_by_branches: usize,
 }
 
-pub(super) fn is_stub(bytes: &[u8], origin: &Origin<'_>, bits: u32, site: usize) -> bool {
+pub(super) fn is_stub(
+    bytes: &[u8],
+    origin: &Origin<'_>,
+    bits: u32,
+    site: usize,
+    bare: bool,
+) -> bool {
     matches!(
-        read_site(bytes, origin, bits, site),
+        read_site(bytes, origin, bits, site, bare),
         Reading::Import(_) | Reading::NopOrJunk { .. } | Reading::Unresolved(Why::Conflict)
     )
+}
+
+pub(super) fn stub_target(
+    bytes: &[u8],
+    origin: &Origin<'_>,
+    bits: u32,
+    site: usize,
+    bare: bool,
+) -> Option<u64> {
+    match read_site(bytes, origin, bits, site, bare) {
+        Reading::Import(import) => Some(import.target),
+        Reading::NopOrJunk { call, .. } => Some(call.target),
+        _ => None,
+    }
 }
 
 pub(super) fn site_exit(bytes: &[u8], origin: &Origin<'_>, bits: u32, at: usize) -> StubExit {
@@ -150,8 +178,7 @@ pub(super) fn site_exit(bytes: &[u8], origin: &Origin<'_>, bits: u32, at: usize)
     }
 }
 
-// vmp's resource protection swaps an import's stub for a wrapper run in its virtual machine; the
-// wrapper hands the call on to the api it stands for
+// resource protection wraps some imports in the vm
 fn wrapper_called(bytes: &[u8], origin: &Origin<'_>, bits: u32, at: usize) -> Option<WrappedCall> {
     (bytes.get(at) == Some(&CALL_REL32)).then_some(())?;
     let base = origin.base as u64;
@@ -194,28 +221,29 @@ fn unresolved_reason(failure: x86::Failure) -> Option<Why> {
 
 pub(super) fn resolve(
     bytes: &[u8],
-    bits: u32,
     layout: &Layout,
     code: &[Range<usize>],
+    mutated: &[Range<usize>],
     payload: &Payload<'_>,
     origin: &Origin<'_>,
     mut linked: HashSet<String>,
 ) -> Found {
+    let bits = payload.bits;
     let stubs = layout.stubs.clone().unwrap_or(layout.block.clone()); // stubs only, never mempe's sections
     let base = origin.base as u64;
     let mut unresolved = Unresolved::default();
+    let into_stub = |target: usize| stubs.contains(&target) && !covers(mutated, target);
 
     let readings = RefCell::new(HashMap::<usize, Reading>::new());
     let reading = |at: usize| -> Reading {
         if let Some(known) = readings.borrow().get(&at) {
             return known.clone();
         }
-        let fresh = read_site(bytes, origin, bits, at);
+        let fresh = read_site(bytes, origin, bits, at, covers(mutated, at));
         readings.borrow_mut().insert(at, fresh.clone());
         fresh
     };
-    // code goes on past vmp's spare byte, never at it: read as an instruction, that byte can swallow
-    // the next site's call and become a site of its own
+    // vmp's spare byte can swallow the next call
     let after_stub = |insn: &Instruction| {
         let site = usize::try_from(insn.ip().checked_sub(base)?).ok()?;
         let target = usize::try_from(insn.near_branch_target().checked_sub(base)?).ok()?;
@@ -223,19 +251,21 @@ pub(super) fn resolve(
             insn.flow_control(),
             FlowControl::UnconditionalBranch | FlowControl::Call
         );
-        let into_stub = branch
+        let stub_site = branch
             && is_near_immediate(insn)
-            && stubs.contains(&target)
+            && into_stub(target)
             && readings.borrow().len() < MAX_STUB_SITES;
 
-        match into_stub.then(|| reading(site))? {
+        match stub_site.then(|| reading(site))? {
             Reading::Import(import) => Some(base + (import.site + import.len) as u64),
             _ => None,
         }
     };
     let resume = |insn: &Instruction| payload.resume_after(insn).or_else(|| after_stub(insn));
 
-    let branches = direct_branches(bytes, base, bits, code, &resume);
+    let mut branches = direct_branches(bytes, base, bits, code, &resume);
+    branches.sort_by_key(|branch| branch.site);
+    branches.dedup_by_key(|branch| branch.site);
     let targets: HashSet<usize> = branches.iter().map(|branch| branch.target).collect();
     let mut placed = HashSet::new();
     let mut by_landing = |call: &Import, nop: &Import| {
@@ -249,7 +279,10 @@ pub(super) fn resolve(
     let mut vm_entries = BTreeSet::new();
     let mut sites = 0;
     for branch in branches {
-        if !stubs.contains(&branch.target) {
+        if covers(mutated, branch.target) {
+            continue;
+        }
+        if !into_stub(branch.target) {
             let into_vm = layout.block.contains(&branch.target);
             if into_vm {
                 vm_entries.insert(branch.target);
@@ -286,7 +319,7 @@ pub(super) fn resolve(
         .flat_map(|range| range.clone())
         .filter(|at| matches!(bytes.get(*at), Some(&CALL_REL32 | &JUMP_REL32)))
         .filter(|at| !read.contains(at))
-        .filter(|at| rel32_target(bytes, *at).is_some_and(|target| stubs.contains(&target))); // decode desync after a stub's junk byte
+        .filter(|at| rel32_target(bytes, *at).is_some_and(into_stub));
     let mut recovered = Vec::new();
     for at in missed {
         if sites >= MAX_STUB_SITES {
@@ -295,19 +328,34 @@ pub(super) fn resolve(
         }
 
         sites += 1;
-        match read_site(bytes, origin, bits, at) {
+        match read_site(bytes, origin, bits, at, covers(mutated, at)) {
             Reading::Import(site) if !overlaps_any(&site, &kept) => recovered.push(site),
             Reading::NopOrJunk { call, nop } => match by_landing(&call, &nop) {
                 Some(site) if !overlaps_any(&site, &kept) => recovered.push(site),
                 Some(_) => {}
                 None => unresolved.add(Why::Conflict, 1),
             },
-            Reading::Import(_) | Reading::Stray => {} // undecoded bytes: a chance match is no site
+            Reading::Import(_) | Reading::Stray => {}
             Reading::Unresolved(why) => unresolved.add(why, 1),
         }
     }
 
     kept.extend(drop_overlaps(recovered, &mut unresolved));
+
+    // x64 vmp parks stubs in freed leaf bodies too
+    let in_program = |target: usize| layout.code.iter().any(|range| range.contains(&target));
+    let parked: Vec<Import> = direct_branches(bytes, base, bits, mutated, &resume)
+        .into_iter()
+        .filter(|branch| in_program(branch.target) && !covers(mutated, branch.target))
+        .filter(|branch| !read.contains(&branch.site))
+        .filter_map(
+            |branch| match read_site(bytes, origin, bits, branch.site, true) {
+                Reading::Import(site) if !overlaps_any(&site, &kept) => Some(site),
+                _ => None,
+            },
+        )
+        .collect();
+    kept.extend(drop_overlaps(parked, &mut unresolved));
     kept.sort_by_key(|site| site.site);
 
     linked.extend(
@@ -391,9 +439,10 @@ pub(super) fn rebuild(
     found: &Found,
     msvc: bool,
     origin: &Origin<'_>,
-) -> Option<PackerImports> {
-    let sites = &found.resolved;
-    let targets: Vec<u64> = sites
+    landings: &HashSet<usize>,
+) -> Option<Rebuilt> {
+    let targets: Vec<u64> = found
+        .resolved
         .iter()
         .map(|site| site.target)
         .chain(found.virtualized.iter().copied())
@@ -401,32 +450,42 @@ pub(super) fn rebuild(
     (!targets.is_empty()).then_some(())?;
 
     let base = origin.base;
-    let width = model.kind.pointer_width();
+    let kind = model.kind;
+    let width = kind.pointer_width();
     let table = table_layout(&targets, msvc, origin.exports);
 
     let iat_size = table.slots.len().checked_mul(width)?;
     let mut slots = vec![0u8; iat_size];
     for (index, target) in table.slots.iter().enumerate() {
         if let Some(target) = target {
-            write_pointer(&mut slots, index * width, model.kind, *target).ok()?;
+            write_pointer(&mut slots, index * width, kind, *target).ok()?;
         }
     }
 
+    // a parked ret cleaned code still jumps to must survive
+    let keeps_landing = |site: &Import| {
+        (site.site + REL32_LEN..site.site + site.len).any(|at| landings.contains(&at))
+    };
+    let starts_with_branch =
+        |site: &Import| matches!(restored.get(site.site), Some(&(CALL_REL32 | JUMP_REL32)));
+    let (thunked, direct): (Vec<&Import>, Vec<&Import>) = found
+        .resolved
+        .iter()
+        .filter(|site| !keeps_landing(site) || starts_with_branch(site))
+        .partition(|site| site.thunk || keeps_landing(site));
     let image_len = restored.len();
     let patches_for = |iat_rva: usize| -> Option<Vec<(Range<usize>, Vec<u8>)>> {
-        sites
+        direct
             .iter()
             .map(|site| {
                 let slot_rva = iat_rva + table.slot_of.get(&site.target)? * width;
                 let end = site.site.checked_add(site.len)?;
-                let disp = match model.kind {
-                    PeKind::Pe32Plus => i32::try_from(slot_rva as i64 - end as i64).ok()?, // rip relative vs absolute
-                    PeKind::Pe32 => {
-                        i32::from_ne_bytes(u32::try_from(base + slot_rva).ok()?.to_ne_bytes())
-                    }
-                };
-
-                let encoded = encode(site.flow, site.len, model.kind, disp);
+                let encoded = encode(
+                    site.flow,
+                    site.len,
+                    kind,
+                    slot_disp(kind, base, slot_rva, end)?,
+                );
                 (encoded.len() == site.len && end <= image_len).then_some((site.site..end, encoded))
             })
             .collect()
@@ -444,11 +503,75 @@ pub(super) fn rebuild(
         model.set_directory(restored, IAT_DIRECTORY, iat_rva, iat_size)?;
     }
 
-    Some(PackerImports::FilledIat {
-        rva,
-        size,
-        names: NameHints::new(),
+    let slot_of = |target: u64| Some(iat_rva + table.slot_of.get(&target)? * width);
+    let placed =
+        !thunked.is_empty() && through_thunks(restored, model, base, &thunked, slot_of).is_some();
+    Some(Rebuilt {
+        imports: PackerImports::FilledIat {
+            rva,
+            size,
+            names: NameHints::new(),
+        },
+        thunked: if placed { thunked.len() } else { 0 },
+        stranded: if placed { 0 } else { thunked.len() },
     })
+}
+
+fn through_thunks(
+    restored: &mut Vec<u8>,
+    model: &PeModel,
+    base: usize,
+    sites: &[&Import],
+    slot_of: impl Fn(u64) -> Option<usize>,
+) -> Option<()> {
+    let mut targets: Vec<u64> = sites.iter().map(|site| site.target).collect();
+    targets.sort_unstable();
+    targets.dedup();
+
+    let thunks_rva = next_section_rva(restored, model)?;
+    let thunk = |index: usize| thunks_rva + index * THUNK_LEN;
+    let mut code = Vec::with_capacity(targets.len() * THUNK_LEN);
+    for (index, target) in targets.iter().enumerate() {
+        let disp = slot_disp(
+            model.kind,
+            base,
+            slot_of(*target)?,
+            thunk(index) + INDIRECT_LEN,
+        )?;
+        code.extend(encode(Flow::Jump, INDIRECT_LEN, model.kind, disp));
+        code.resize(thunk(index + 1) - thunks_rva, INT3);
+    }
+
+    let patches = sites
+        .iter()
+        .map(|site| {
+            let index = targets.binary_search(&site.target).ok()?;
+            let opcode = match site.flow {
+                Flow::Jump => JUMP_REL32,
+                _ => CALL_REL32,
+            };
+            let next = site.site + REL32_LEN;
+            let rel = i32::try_from(thunk(index) as i64 - next as i64).ok()?;
+            Some((site.site, opcode, rel))
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    let placed = append(restored, model, THUNK_SECTION, SectionKind::Code, &code)?;
+    (placed == thunks_rva).then_some(())?;
+    for (site, opcode, rel) in patches {
+        restored[site] = opcode;
+        restored[site + 1..site + REL32_LEN].copy_from_slice(&rel.to_le_bytes());
+    }
+    Some(())
+}
+
+fn slot_disp(kind: PeKind, base: usize, slot_rva: usize, end: usize) -> Option<i32> {
+    match kind {
+        PeKind::Pe32Plus => i32::try_from(slot_rva as i64 - end as i64).ok(),
+        PeKind::Pe32 => Some(i32::from_ne_bytes(
+            u32::try_from(base + slot_rva).ok()?.to_ne_bytes(),
+        )),
+    }
 }
 
 struct Table {
@@ -456,7 +579,7 @@ struct Table {
     slot_of: HashMap<u64, usize>,
 }
 
-// msvc links the ucrt through ucrt.lib, whose import records name the api-ms-win-crt contracts
+// msvc links the ucrt through api-ms-win-crt contracts
 fn table_layout(targets: &[u64], msvc: bool, exports: &ExportIndex) -> Table {
     let contract = |target: u64| {
         let mut contracts = exports
@@ -500,17 +623,26 @@ fn table_layout(targets: &[u64], msvc: bool, exports: &ExportIndex) -> Table {
     table
 }
 
-fn read_site(bytes: &[u8], origin: &Origin<'_>, bits: u32, at: usize) -> Reading {
-    let readings: Vec<_> = candidate_starts(bytes, at, bits)
+fn covers(ranges: &[Range<usize>], at: usize) -> bool {
+    let after = ranges.partition_point(|range| range.end <= at);
+    ranges.get(after).is_some_and(|range| range.contains(&at))
+}
+
+fn read_site(bytes: &[u8], origin: &Origin<'_>, bits: u32, at: usize, bare: bool) -> Reading {
+    let starts = match bare {
+        true => vec![at],
+        false => candidate_starts(bytes, at, bits),
+    };
+    let readings: Vec<_> = starts
         .into_iter()
-        .map(|start| place(bytes, origin, bits, start, at))
+        .map(|start| place(bytes, origin, bits, start, at, bare))
         .collect();
     let no_stub = readings.iter().all(Result::is_err);
     if let Some(site) = no_stub
-        .then(|| wrapper_site(bytes, origin, bits, at))
+        .then(|| wrapper_site(bytes, origin, bits, at, bare))
         .flatten()
     {
-        return Reading::Import(site); // no start reads as a stub: a wrapper in the vm
+        return Reading::Import(site);
     }
 
     match choose(readings.iter().cloned()) {
@@ -521,7 +653,6 @@ fn read_site(bytes: &[u8], origin: &Origin<'_>, bits: u32, at: usize) -> Reading
     }
 }
 
-// a jump stub never returns, so only the code around it says whether vmp's spare byte is the nop in front or the byte after
 fn nop_or_junk(bytes: &[u8], readings: &[Result<Import, Option<Why>>]) -> Option<Reading> {
     let [call, nop] = readings
         .iter()
@@ -569,7 +700,7 @@ fn choose(readings: impl Iterator<Item = Result<Import, Option<Why>>>) -> Readin
         match against {
             None | Some((true, Ordering::Less)) => chosen = Some(site), // shorter reading wins
             Some((true, Ordering::Greater)) => {}
-            Some(_) => conflict = true, // same length from two starts: either byte may be the junk one
+            Some(_) => conflict = true,
         }
     }
 
@@ -609,6 +740,7 @@ fn place(
     bits: u32,
     start: usize,
     at: usize,
+    bare: bool,
 ) -> Result<Import, Option<Why>> {
     let base = origin.base as u64;
     let address = |offset: usize| base + offset as u64;
@@ -641,14 +773,16 @@ fn place(
         return Err(Some(Why::NoReading));
     }
 
-    let len = match first.end {
-        Some(end) => end
+    let len = match (first.end, bare) {
+        (Some(end), _) => end
             .checked_sub(address(start))
             .and_then(|len| usize::try_from(len).ok())
             .ok_or(Some(Why::NoReading))?,
-        None => (at - start + REL32_LEN).max(INDIRECT_LEN), // jump stub, no return address
+        (None, true) => REL32_LEN,
+        (None, false) => (at - start + REL32_LEN).max(INDIRECT_LEN),
     };
-    if !fits(first.flow, len, bits) || start + len > bytes.len() {
+    let thunk = bare && len == REL32_LEN && matches!(first.flow, Flow::Call | Flow::Jump);
+    if !(thunk || fits(first.flow, len, bits)) || start + len > bytes.len() {
         return Err(Some(Why::NoReading));
     }
 
@@ -658,21 +792,29 @@ fn place(
         flow: first.flow,
         target: first.target,
         wrapper: false,
+        thunk,
     })
 }
 
-// the cleaned copy pads a wrapper's call with a nop, room for the call through a slot
-fn wrapper_site(bytes: &[u8], origin: &Origin<'_>, bits: u32, at: usize) -> Option<Import> {
+// vmp pads a wrapper's call with a nop
+fn wrapper_site(
+    bytes: &[u8],
+    origin: &Origin<'_>,
+    bits: u32,
+    at: usize,
+    bare: bool,
+) -> Option<Import> {
     let padded = bytes.get(at + REL32_LEN) == Some(&NOP);
-    padded.then_some(())?;
+    (bare || padded).then_some(())?;
     let wrapped = wrapper_called(bytes, origin, bits, at)?;
 
     Some(Import {
         site: at,
-        len: REL32_LEN + 1,
+        len: REL32_LEN + usize::from(!bare),
         flow: Flow::Call,
         target: wrapped_import(origin.exports, origin.memory, bits, &wrapped)?,
         wrapper: true,
+        thunk: bare,
     })
 }
 
