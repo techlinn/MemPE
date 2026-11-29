@@ -1,7 +1,6 @@
 use std::ops::Range;
 
 use super::Packed;
-use crate::pe::IMAGE_SCN_MEM_WRITE;
 use crate::pe::SECTION_NAME_SIZE;
 use crate::pe::UNWIND_INFO_OFFSET;
 use crate::pe::bytes::{read_pointer, read_u16, read_u32, write_u32};
@@ -92,7 +91,7 @@ pub(super) fn name(restored: &mut [u8], packed: &Packed<'_>, tables: &Tables) ->
             .linked
             .iter()
             .find(|piece| piece.start == range.start);
-        let writable = section.characteristics() & IMAGE_SCN_MEM_WRITE != 0;
+        let writable = section.is_writable();
         let second_code = section.is_executable() && Some(range.start) != first_code;
 
         let holds = |rva: Option<usize>| rva.is_some_and(|rva| range.contains(&rva));

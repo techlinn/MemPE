@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use windows::Win32::System::Memory::{MEM_COMMIT, MEM_IMAGE};
+use windows::Win32::System::Memory::{MEM_COMMIT, MEM_IMAGE, MEM_MAPPED};
 
 use super::{
     AddressSpace, MAX_HEADER_READ, MAX_IMAGES, MAX_NON_IMAGE_SCAN_PAGES, MemoryRegion, PAGE_SIZE,
-    READ_CHUNK, RawRegion, is_executable, is_readable, lasting_protection, mapped_file_name,
-    read_region,
+    READ_CHUNK, RawRegion, is_executable, is_readable, lasting_protection, read_region,
 };
 use crate::pe::bytes::read_u32;
 use crate::pe::parse::parse_disk_image;
 use crate::pe::{DOS_LFANEW_OFFSET, DOS_MAGIC, MAX_IMAGE_SIZE, PE_SIGNATURE, PeModel};
+use crate::process::mapped_file_name;
 use crate::{AppError, AppResult};
 
 pub(super) fn readable_non_image_allocations(
@@ -26,12 +26,16 @@ pub(super) fn readable_non_image_allocations(
                 && is_readable(region.protect)
                 && !is_executable(region.protect)
         })
-        .map(|region| region.allocation_base)
-        .filter(|base| !executable.contains(base))
-        .collect::<BTreeSet<usize>>();
+        .map(|region| (region.allocation_base, region.kind))
+        .filter(|(base, _)| !executable.contains(base))
+        .collect::<BTreeMap<usize, u32>>();
+
+    // only a mapped view can be backed by a file
+    let file_backed = |base: usize| mapped_file_name(space.handle(), base).is_some();
     candidates
         .into_iter()
-        .filter(|base| mapped_file_name(space.handle(), *base).is_none())
+        .filter(|(base, kind)| *kind != MEM_MAPPED.0 || !file_backed(*base))
+        .map(|(base, _)| base)
         .collect()
 }
 

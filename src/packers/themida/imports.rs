@@ -47,9 +47,10 @@ impl Imports {
         };
 
         self.describe(report);
-        packed
-            .model()
-            .set_directory(restored, IAT_DIRECTORY, range.start, range.len())?; // themida wipes the header entry, not the table
+        let model = packed.model();
+        if model.directory_offset(IAT_DIRECTORY).is_some() {
+            model.set_directory(restored, IAT_DIRECTORY, range.start, range.len())?; // themida wipes the header entry, not the table
+        }
 
         let end = packed.layout.original_end;
         let program = first_section_rva(&packed.image.model().sections).unwrap_or(end)..end;

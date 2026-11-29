@@ -31,7 +31,7 @@ Here it is on a UPX-packed crackme:
 
 ```text
 > mempe.exe upx_crackme.exe
-mempe 0.7.0
+mempe 0.8.0
 [*] stopped at oep 0x00002700 (50 ms)
 [*] upx_crackme.exe pid 29380 x64
 [+] detected UPX 5.30
@@ -92,9 +92,6 @@ From there it snapshots the process, finds every module plus any PE hiding in no
 | Themida / WinLicense | Supported | 3.1.8 and 3.2.4, x86 and x64 |
 | VMProtect | Supported | 3.9.4, 3.9.6 and 3.10.4, x86 and x64 |
 | Code Virtualizer | Supported | 3.1.4 and 4.0.1, x86 and x64 |
-| Enigma Protector | Planned | - |
-| Enigma Virtual Box | Planned | - |
-| Obsidium | Planned | - |
 | Anything else | Generic dump | Any |
 
 Anything missing? [Open an issue](https://github.com/techlinn/MemPE/issues) and I'll add it.

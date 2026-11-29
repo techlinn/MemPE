@@ -30,6 +30,13 @@ pub(super) const MAX_CANDIDATES: usize = 32;
 pub(super) const MAX_STREAMS: usize = 256;
 pub(super) const TOO_MANY: &str = "too_many_stubs";
 pub(super) const MODIFIED_STUB: &str = "(modified stub)";
+
+pub(super) fn stub_basis(version: &str) -> &'static str {
+    match version.ends_with(MODIFIED_STUB) {
+        true => "stub_invariants",
+        false => "stub",
+    }
+}
 const DISAGREE: &str = "stubs_disagree";
 
 const DATA_NAME: [u8; 8] = *b".data\0\0\0";
@@ -195,9 +202,11 @@ fn restore_merged(image: &PeImage<'_>, origin: &Origin<'_>, merged: MergedImage)
             .collect::<Vec<_>>()
     });
 
+    let mut report = PackerReport::new(name, Some(version.to_owned()));
+    report.recognised_by(stub_basis(version));
     let mut work = Restore {
         restored: image.bytes().to_vec(),
-        report: PackerReport::new(name, Some(version.to_owned())),
+        report,
         model,
         original,
         base: origin.base,
@@ -218,7 +227,7 @@ fn restore_merged(image: &PeImage<'_>, origin: &Origin<'_>, merged: MergedImage)
 
     let finished = listed
         .as_ref()
-        .is_some_and(|listed| stub_finished(image.bytes(), original, &listed.modules));
+        .is_some_and(|listed| last_iat_slot_written(image.bytes(), original, &listed.modules));
     if !finished {
         let copied = work.copy_program(program_inferred);
         need(copied, "program_over_image")?;
@@ -1004,7 +1013,7 @@ fn read_only_end(restored: &[u8], model: &PeModel) -> usize {
     .unwrap_or(0)
 }
 
-fn stub_finished(memory: &[u8], original: &[u8], modules: &[ModuleImports]) -> bool {
+fn last_iat_slot_written(memory: &[u8], original: &[u8], modules: &[ModuleImports]) -> bool {
     modules
         .iter()
         .rev()

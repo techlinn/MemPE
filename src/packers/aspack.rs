@@ -196,7 +196,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     };
 
     match stub.and_then(|stub| restore(image, &stub, origin)) {
-        Ok(unpacked) => Some(unpacked),
+        Ok(unpacked) => Some(unpacked.recognised_by("stub")),
         Err(refusal) => Some(Unpacked::refused(NAME, None, refusal)),
     }
 }
@@ -587,7 +587,8 @@ fn restore(image: &PeImage<'_>, stub: &Stub, origin: &Origin<'_>) -> Step<Unpack
             Some(listed)
         }
         None => {
-            let scanned = restore_imports(&mut restored, model, stub, original_end, origin.base);
+            let scanned =
+                imports_by_iat_shape(&mut restored, model, stub, original_end, origin.base);
             match &scanned {
                 Some(PackerImports::Listed(_)) => {
                     report.inferred(Part::Imports, "iat_by_shape");
@@ -896,7 +897,7 @@ fn original_flags(bytes: &[u8], stub: &Stub, section: &SectionModel) -> Option<u
         })
 }
 
-fn restore_imports(
+fn imports_by_iat_shape(
     restored: &mut [u8],
     model: &PeModel,
     stub: &Stub,

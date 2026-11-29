@@ -9,7 +9,7 @@ use super::{
     PAGE_SIZE, is_executable, is_readable, is_writable, lasting_protection, read_region,
 };
 use crate::process::TargetProcess;
-pub(super) use crate::process::mapped_file_name;
+use crate::process::mapped_file_name;
 use crate::process::{DriveMap, FileIdentity};
 use crate::rebuild::RegionProtection;
 use crate::{AppError, AppResult};

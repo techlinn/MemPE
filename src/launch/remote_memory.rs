@@ -1,5 +1,3 @@
-use std::ops::Range;
-
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Diagnostics::Debug::{FlushInstructionCache, WriteProcessMemory};
 use windows::Win32::System::Memory::{
@@ -121,17 +119,20 @@ pub(super) fn is_read_execute(protection: PAGE_PROTECTION_FLAGS) -> bool {
     protection.0 & ACCESS_MASK == PAGE_EXECUTE_READ.0
 }
 
-pub(super) fn allow_execute_from(process: HANDLE, address: usize) -> Option<Range<usize>> {
-    let region = query_region(process, address)?;
+// plain pages from address up to limit, within its region
+pub(super) fn allow_execute(process: HANDLE, address: usize, limit: usize) -> bool {
+    let Some(region) = query_region(process, address) else {
+        return false;
+    };
     let access = region.protect & ACCESS_MASK;
     let plain = PAGE_READONLY.0..PAGE_EXECUTE.0;
     if region.state != MEM_COMMIT.0 || !plain.contains(&access) {
-        return None;
+        return false;
     }
 
     let page = address & !(PAGE_SIZE - 1);
-    let end = region.end();
+    let end = region.end().min(limit);
     let executable = PAGE_PROTECTION_FLAGS(region.protect & !ACCESS_MASK | access << EXECUTE_SHIFT);
 
-    protect(process, page, end.saturating_sub(page), executable).map(|_| page..end)
+    end > page && protect(process, page, end - page, executable).is_some()
 }

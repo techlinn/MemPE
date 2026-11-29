@@ -31,8 +31,9 @@ pub(super) fn add_packed_module(
         None => owning_module(image, exports, module, slot_at),
     };
     let Some(name) = name else {
-        plan.undetermined_module_slots = plan
-            .undetermined_module_slots
+        plan.counts.lost_import_slots = plan
+            .counts
+            .lost_import_slots
             .saturating_add(module.functions.len());
         return;
     };

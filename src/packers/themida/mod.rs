@@ -21,7 +21,7 @@ use crate::unpack::tables::{
     restore_exception_directory, restore_linked_exports, restore_relocation_directory, restore_tls,
 };
 use crate::unpack::x86::branches::{Branch, JUMP_REL32, direct_branches, rel32_target};
-use crate::unpack::x86::opcodes::{INT3, NOP, RET};
+use crate::unpack::x86::opcodes::INT3;
 use crate::unpack::x86::{StubRunner, WrapperLeadsTo};
 use crate::unpack::{Origin, PackerId, PackerReport, Part, Unpacked};
 
@@ -29,7 +29,6 @@ const WINLICENSE_SECTION: &[u8] = b".winlice"; // default name is all that marks
 const SECTION_NAMES: [&[u8]; 3] = [b".themida", WINLICENSE_SECTION, b".boot"]; // defaults a project can rename
 const MIN_ENGINE_SECTION: u32 = 0x8_0000;
 const FUNCTION_ALIGNMENT: usize = 16;
-const BEFORE_A_FUNCTION: [u8; 3] = [INT3, NOP, RET];
 const FUNCTION_BEGIN: usize = 0;
 const UNWIND_FLAGS_SHIFT: u8 = 3; // version in the low three bits
 const UNWIND_CHAIN_INFO: u8 = 0x4;
@@ -88,18 +87,6 @@ impl Functions {
 pub(super) fn aligned_or_after_int3(image: &[u8], at: usize) -> bool {
     at.is_multiple_of(FUNCTION_ALIGNMENT)
         || at.checked_sub(1).and_then(|before| image.get(before)) == Some(&INT3)
-}
-
-pub(super) fn opens_section_or_follows_padding(
-    bytes: &[u8],
-    code: &[Range<usize>],
-    at: usize,
-) -> bool {
-    code.iter().any(|range| range.start == at)
-        || at
-            .checked_sub(1)
-            .and_then(|before| bytes.get(before))
-            .is_some_and(|before| BEFORE_A_FUNCTION.contains(before))
 }
 
 pub(super) fn jumps_into(bytes: &[u8], at: usize, range: &Range<usize>) -> bool {
@@ -205,6 +192,10 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         false => PackerId::Themida,
     };
     let mut report = PackerReport::new(name, None);
+    report.recognised_by(match layout.named {
+        true => "section_names",
+        false => "vm_boot_spinlock",
+    });
     let mut restored = image.bytes().to_vec();
 
     let imports = imports::restore(&mut restored, &packed);
@@ -214,7 +205,9 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         return Some(Unpacked::detected_only(name, None, reason));
     }
 
-    let iat = imports.declare(&mut restored, &packed, &mut report)?;
+    let Some(iat) = imports.declare(&mut restored, &packed, &mut report) else {
+        return Some(Unpacked::detected_only(name, None, "iat_undeclared"));
+    };
 
     let parts = pogo_parts(&restored, model, layout.original_end);
     let tls = restore_tls(
@@ -275,7 +268,8 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     demutation::apply(&mut restored, &packed, &unmutated, &mut report);
     sdk_macros::clean(&mut restored, &packed, &unmutated, &mut report);
 
-    Unpacked::restored(restored, report, Some(iat)).ok()
+    let unpacked = Unpacked::restored(restored, report, Some(iat));
+    Some(unpacked.unwrap_or_else(|refusal| Unpacked::refused(name, None, refusal))) // a miss here must not hand the file to another packer
 }
 
 fn layout(bytes: &[u8], model: &PeModel) -> Option<Layout> {

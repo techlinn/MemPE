@@ -1,13 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use iced_x86::{FlowControl, Mnemonic};
 
+use super::oreans::{opens_section_or_follows_padding, same_register_move};
 use super::{Packer, entry_jumps};
 use crate::pe::{EXCEPTION_DIRECTORY, PeImage, PeModel, SectionModel};
 use crate::unpack::tables::{point_at_kept_exception_table, restore_kept_exception_table};
-use crate::unpack::x86::branches::{REL32_LEN, decode_one, is_near_immediate, rel32_target};
-use crate::unpack::x86::opcodes::{CALL_REL32, INT3, JUMP_REL32, MAX_INSTRUCTION, NOP, RET};
+use crate::unpack::x86::branches::{
+    REL32_LEN, decode_one, is_near_immediate, rel32_sites, rel32_target,
+};
+use crate::unpack::x86::opcodes::{CALL_REL32, JUMP_REL32, MAX_INSTRUCTION};
 use crate::unpack::x86::saves_context;
 use crate::unpack::{Origin, PackerId, PackerReport, Part, Unpacked, file_base};
 
@@ -19,9 +22,6 @@ const PROTECTED_MARKER: [u8; 32] = [
     0x6E, 0xD2, 0xBF, 0x0D, 0xF6, 0xE3, 0x22, 0x5B, 0xA9, 0xAB, 0xB8, 0x56, 0xF4, 0x24, 0xF9, 0x34,
 ]; // 4.0 marks files it already protected
 const MARKER_ALIGN: usize = 16;
-const MOV_BYTE: u8 = 0x88;
-const MOV: u8 = 0x89;
-const REGISTER_FORM: u8 = 0xC0; // modrm mod 11
 const MIN_FILLER: usize = 3; // a marked block's end becomes a run of same-register movs
 const FILLER_REACH: usize = 0x10000; // how far past its entry jump a block's filler may start
 const MIN_STEALTH_CALLS: usize = 256; // stealth area filler: dummy calls
@@ -34,6 +34,7 @@ const DECRYPTED_ON_USE: &str = "decrypted_on_use";
 struct Entry {
     site: usize,
     machine: usize,
+    basis: &'static str,
 }
 
 struct Machine {
@@ -55,18 +56,17 @@ fn find(image: &PeImage<'_>) -> Option<Machine> {
         .collect();
     let section_of = |at: usize| code.iter().find(|range| range.contains(&at));
 
-    let jumps: Vec<(Entry, usize)> = code
-        .iter()
-        .flat_map(|range| {
-            range.clone().filter(|at| {
-                matches!(bytes.get(*at), Some(&JUMP_REL32) | Some(&CALL_REL32)) // a compressed machine is called
-            })
-        })
-        .filter_map(|site| {
-            let first = rel32_target(bytes, site)?;
+    let jumps: Vec<(Entry, usize)> = rel32_sites(bytes, &code, &[JUMP_REL32, CALL_REL32]) // a compressed machine is called
+        .filter_map(|(site, first)| {
             let machine = entry_jumps(bytes, first).last().copied().unwrap_or(first);
-            (section_of(machine).is_some() && saves_flags_first(bytes, bits, first))
-                .then_some((Entry { site, machine }, first))
+            (section_of(machine).is_some() && saves_flags_first(bytes, bits, first)).then_some((
+                Entry {
+                    site,
+                    machine,
+                    basis: "",
+                },
+                first,
+            ))
         })
         .collect();
 
@@ -83,18 +83,22 @@ fn find(image: &PeImage<'_>) -> Option<Machine> {
     let elsewhere = |entry: &Entry| section_of(entry.site) != section_of(entry.machine);
     let mut entries: Vec<Entry> = jumps
         .into_iter()
-        .filter(|(entry, first)| {
+        .filter_map(|(entry, first)| {
             let section_end = section_of(entry.site).map_or(0, |range| range.end);
-            let block_end = filler_after(bytes, entry.site, section_end);
-            let whole_function =
-                opens_function(bytes, entry.site, &code) && (elsewhere(entry) || stealth);
-            let machine_entry =
-                (elsewhere(entry) || stealth) && contexts.get(first).copied().unwrap_or(false);
-            block_end || whole_function || machine_entry
+            let away = elsewhere(&entry) || stealth;
+            let basis = if filler_after(bytes, entry.site, section_end) {
+                "block_filler"
+            } else if away && contexts.get(&first).copied().unwrap_or(false) {
+                "context_save"
+            } else if away && opens_section_or_follows_padding(bytes, &code, entry.site) {
+                "function_start"
+            } else {
+                return None;
+            };
+            Some(Entry { basis, ..entry })
         })
-        .map(|(entry, _)| entry)
         .collect();
-    let blocks: Vec<usize> = entries.iter().map(|entry| entry.site).collect();
+    let blocks: HashSet<usize> = entries.iter().map(|entry| entry.site).collect();
     entries.retain(|entry| {
         rel32_target(bytes, entry.site).is_none_or(|first| !blocks.contains(&first))
     }); // calls to a virtualized function
@@ -112,7 +116,7 @@ fn find(image: &PeImage<'_>) -> Option<Machine> {
             entry.machine = *machine;
         }
     }
-    let calls: Vec<usize> = entries
+    let calls: HashSet<usize> = entries
         .iter()
         .filter(|entry| bytes.get(entry.site) == Some(&CALL_REL32))
         .map(|entry| entry.site)
@@ -187,13 +191,8 @@ fn carries_marker(bytes: &[u8], range: &Range<usize>) -> bool {
         .any(|at| code[at..].starts_with(&PROTECTED_MARKER))
 }
 
-fn same_register_mov(bytes: &[u8], at: usize) -> bool {
-    matches!(bytes.get(at..at + 2), Some(&[op, modrm])
-        if (op == MOV || op == MOV_BYTE) && modrm >= REGISTER_FORM && (modrm >> 3) & 7 == modrm & 7)
-}
-
 fn filler_at(bytes: &[u8], at: usize) -> bool {
-    (0..MIN_FILLER).all(|index| same_register_mov(bytes, at + index * 2))
+    (0..MIN_FILLER).all(|index| same_register_move(bytes, at + index * 2))
 }
 
 fn filler_after(bytes: &[u8], site: usize, end: usize) -> bool {
@@ -201,25 +200,10 @@ fn filler_after(bytes: &[u8], site: usize, end: usize) -> bool {
     (start..end.min(start + FILLER_REACH)).any(|at| filler_at(bytes, at))
 }
 
-fn opens_function(bytes: &[u8], site: usize, code: &[Range<usize>]) -> bool {
-    code.iter().any(|range| range.start == site)
-        || site
-            .checked_sub(1)
-            .and_then(|before| bytes.get(before))
-            .is_some_and(|before| [INT3, NOP, RET].contains(before))
-}
-
 fn stealth_leftover(bytes: &[u8], code: &[Range<usize>]) -> bool {
     let mut calls: HashMap<usize, Vec<usize>> = HashMap::new();
-    for range in code {
-        for at in range
-            .clone()
-            .filter(|at| bytes.get(*at) == Some(&CALL_REL32))
-        {
-            if let Some(target) = rel32_target(bytes, at) {
-                calls.entry(target).or_default().push(at);
-            }
-        }
+    for (at, target) in rel32_sites(bytes, code, &[CALL_REL32]) {
+        calls.entry(target).or_default().push(at);
     }
 
     calls.values_mut().any(|sites| {
@@ -277,6 +261,15 @@ fn unpack(image: &PeImage<'_>, _origin: &Origin<'_>) -> Option<Unpacked> {
     let model = image.model();
 
     let mut report = PackerReport::new(NAME, None);
+    if machine.marked {
+        report.recognised_by("marker");
+    }
+    for entry in &machine.entries {
+        report.recognised_by(entry.basis);
+    }
+    if machine.entries.is_empty() {
+        report.recognised_by("string_filler");
+    }
     let mut restored = image.bytes().to_vec();
     let copied_into_code = model
         .directory(&restored, EXCEPTION_DIRECTORY)
@@ -289,7 +282,10 @@ fn unpack(image: &PeImage<'_>, _origin: &Origin<'_>) -> Option<Unpacked> {
     }
     describe(&machine, &mut report);
 
-    let mut unpacked = Unpacked::restored(restored, report, None).ok()?;
+    let mut unpacked = match Unpacked::restored(restored, report, None) {
+        Ok(unpacked) => unpacked,
+        Err(refusal) => return Some(Unpacked::refused(NAME, None, refusal)),
+    };
     unpacked.findings.packer_ranges = machine.sections; // the program still enters them
     Some(unpacked)
 }

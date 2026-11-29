@@ -2,12 +2,12 @@ use crate::pe::PeKind;
 use crate::{AppError, AppResult};
 
 pub(crate) fn read_u16(bytes: &[u8], offset: usize) -> AppResult<u16> {
-    let value = range(bytes, offset, 2, "PE field")?;
+    let value = range(bytes, offset, 2)?;
     Ok(u16::from_le_bytes([value[0], value[1]]))
 }
 
 pub(crate) fn read_u32(bytes: &[u8], offset: usize) -> AppResult<u32> {
-    let value = range(bytes, offset, 4, "PE field")?;
+    let value = range(bytes, offset, 4)?;
     Ok(u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
 }
 
@@ -15,7 +15,7 @@ pub(crate) fn read_pointer(bytes: &[u8], offset: usize, kind: PeKind) -> AppResu
     match kind {
         PeKind::Pe32 => Ok(read_u32(bytes, offset)? as usize),
         PeKind::Pe32Plus => {
-            let value = range(bytes, offset, 8, "PE pointer")?;
+            let value = range(bytes, offset, 8)?;
             let pointer = u64::from_le_bytes([
                 value[0], value[1], value[2], value[3], value[4], value[5], value[6], value[7],
             ]);
@@ -48,17 +48,17 @@ pub(crate) fn read_ascii(bytes: &[u8], offset: usize, limit: usize) -> Option<&s
 }
 
 pub(crate) fn write_u16(bytes: &mut [u8], offset: usize, value: u16) -> AppResult<()> {
-    range_mut(bytes, offset, 2, "PE field")?.copy_from_slice(&value.to_le_bytes());
+    range_mut(bytes, offset, 2)?.copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 
 pub(crate) fn write_u32(bytes: &mut [u8], offset: usize, value: u32) -> AppResult<()> {
-    range_mut(bytes, offset, 4, "PE field")?.copy_from_slice(&value.to_le_bytes());
+    range_mut(bytes, offset, 4)?.copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 
 pub(crate) fn write_u64(bytes: &mut [u8], offset: usize, value: u64) -> AppResult<()> {
-    range_mut(bytes, offset, 8, "PE field")?.copy_from_slice(&value.to_le_bytes());
+    range_mut(bytes, offset, 8)?.copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 
@@ -79,7 +79,7 @@ pub(crate) fn write_pointer(
 }
 
 pub(crate) fn require_range(bytes: &[u8], offset: usize, length: usize) -> AppResult<()> {
-    range(bytes, offset, length, "PE structure").map(|_| ())
+    range(bytes, offset, length).map(|_| ())
 }
 
 pub(crate) fn checked_add(left: usize, right: usize, field: &str) -> AppResult<usize> {
@@ -105,25 +105,20 @@ pub(crate) fn entropy<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> f64 {
         .sum::<f64>()
 }
 
-fn range<'a>(bytes: &'a [u8], offset: usize, length: usize, name: &str) -> AppResult<&'a [u8]> {
+fn range(bytes: &[u8], offset: usize, length: usize) -> AppResult<&[u8]> {
     let end = offset
         .checked_add(length)
-        .ok_or_else(|| AppError::new(format!("{name} range overflowed")))?;
+        .ok_or_else(|| AppError::new("a read range overflowed"))?;
     bytes
         .get(offset..end)
-        .ok_or_else(|| AppError::new(format!("{name} lies outside the image")))
+        .ok_or_else(|| AppError::new("a read lies outside the image"))
 }
 
-fn range_mut<'a>(
-    bytes: &'a mut [u8],
-    offset: usize,
-    length: usize,
-    name: &str,
-) -> AppResult<&'a mut [u8]> {
+fn range_mut(bytes: &mut [u8], offset: usize, length: usize) -> AppResult<&mut [u8]> {
     let end = offset
         .checked_add(length)
-        .ok_or_else(|| AppError::new(format!("{name} range overflowed")))?;
+        .ok_or_else(|| AppError::new("a read range overflowed"))?;
     bytes
         .get_mut(offset..end)
-        .ok_or_else(|| AppError::new(format!("{name} lies outside the image")))
+        .ok_or_else(|| AppError::new("a read lies outside the image"))
 }

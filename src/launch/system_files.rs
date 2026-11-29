@@ -46,8 +46,8 @@ impl SystemFolders {
     }
 }
 
-pub(super) fn system_folders() -> AppResult<&'static SystemFolders> {
-    SystemFolders::known().ok_or_else(|| {
+pub(super) fn require_system_folders() -> AppResult<()> {
+    SystemFolders::known().map(|_| ()).ok_or_else(|| {
         AppError::new(
             "could not find the windows system folders, so windows' own code cannot be told from the program's",
         )

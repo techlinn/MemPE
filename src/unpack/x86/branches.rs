@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ops::Range;
 
 use iced_x86::{
@@ -16,9 +17,53 @@ pub(crate) const STATUS_RFLAGS: u32 = RflagsBits::CF
     | RflagsBits::SF
     | RflagsBits::OF;
 
+const DECODED_SLOTS: usize = 1 << 18;
+
+#[derive(Clone, Copy)]
+struct Decoded {
+    at: u64,
+    bits: u32,
+    length: u8,
+    window: [u8; MAX_INSTRUCTION],
+    insn: Option<Instruction>,
+}
+
+thread_local! {
+    static DECODED: RefCell<Vec<Option<Decoded>>> = const { RefCell::new(Vec::new()) };
+}
+
+// keyed on the bytes too, patched code decodes fresh
 pub(crate) fn decode_one(bits: u32, code: &[u8], at: u64) -> Option<Instruction> {
-    let insn = Decoder::with_ip(bits, code, at, DecoderOptions::NONE).decode();
-    (!insn.is_invalid()).then_some(insn)
+    let length = code.len().min(MAX_INSTRUCTION);
+    let mut window = [0u8; MAX_INSTRUCTION];
+    window[..length].copy_from_slice(&code[..length]);
+    let slot = at as usize & (DECODED_SLOTS - 1);
+
+    DECODED.with(|table| {
+        let mut table = table.borrow_mut();
+        if table.is_empty() {
+            table.resize(DECODED_SLOTS, None);
+        }
+        if let Some(known) = &table[slot]
+            && known.at == at
+            && known.bits == bits
+            && known.length == length as u8
+            && known.window == window
+        {
+            return known.insn;
+        }
+
+        let decoded = Decoder::with_ip(bits, &window[..length], at, DecoderOptions::NONE).decode();
+        let insn = (!decoded.is_invalid()).then_some(decoded);
+        table[slot] = Some(Decoded {
+            at,
+            bits,
+            length: length as u8,
+            window,
+            insn,
+        });
+        insn
+    })
 }
 
 pub(crate) fn instructions<'a>(
@@ -75,6 +120,22 @@ pub(crate) fn is_immediate(kind: OpKind) -> bool {
             | OpKind::Immediate32to64
             | OpKind::Immediate64
     )
+}
+
+// every e8/e9 byte, mid-instruction ones too: packers patch over operands
+pub(crate) fn rel32_sites<'a>(
+    bytes: &'a [u8],
+    code: &'a [Range<usize>],
+    opcodes: &'a [u8],
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    code.iter()
+        .flat_map(|range| range.clone())
+        .filter(|at| {
+            bytes
+                .get(*at)
+                .is_some_and(|opcode| opcodes.contains(opcode))
+        })
+        .filter_map(|at| Some((at, rel32_target(bytes, at)?)))
 }
 
 pub(crate) fn rel32_target(bytes: &[u8], at: usize) -> Option<usize> {

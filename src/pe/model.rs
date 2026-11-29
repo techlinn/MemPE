@@ -226,6 +226,10 @@ impl SectionModel {
         self.characteristics & IMAGE_SCN_MEM_EXECUTE != 0
     }
 
+    pub(crate) fn is_writable(&self) -> bool {
+        self.characteristics & IMAGE_SCN_MEM_WRITE != 0
+    }
+
     pub(crate) fn is_data(&self) -> bool {
         !self.is_executable()
             && self.characteristics & (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE) != 0
@@ -261,6 +265,14 @@ impl PeModel {
     pub(crate) fn dynamic_base(&self, bytes: &[u8]) -> bool {
         read_u16(bytes, self.dll_characteristics_offset)
             .is_ok_and(|flags| flags & DYNAMIC_BASE != 0)
+    }
+
+    pub(crate) fn writable_ranges(&self) -> Vec<Range<usize>> {
+        self.sections
+            .iter()
+            .filter(|section| section.is_writable())
+            .map(SectionModel::range)
+            .collect()
     }
 
     pub(crate) fn relocatable(&self, bytes: &[u8]) -> bool {

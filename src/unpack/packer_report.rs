@@ -172,6 +172,7 @@ pub(crate) struct PackerReport {
     pub(crate) version: Option<String>,
     findings: Vec<Finding>,
     pub(crate) facts: Vec<(&'static str, String)>,
+    pub(crate) evidence: Vec<&'static str>, // what recognised the packer
 }
 
 impl PackerReport {
@@ -181,6 +182,13 @@ impl PackerReport {
             version,
             findings: Vec::new(),
             facts: Vec::new(),
+            evidence: Vec::new(),
+        }
+    }
+
+    pub(crate) fn recognised_by(&mut self, basis: &'static str) {
+        if !self.evidence.contains(&basis) {
+            self.evidence.push(basis);
         }
     }
 
@@ -235,10 +243,6 @@ impl PackerReport {
             .iter()
             .find(|finding| finding.part == Part::EntryPoint && finding.state.rewrote())
             .map(|finding| finding.state)
-    }
-
-    pub(crate) fn mentions(&self, part: Part) -> bool {
-        self.findings.iter().any(|finding| finding.part == part)
     }
 
     pub(crate) fn restored_anything(&self) -> bool {

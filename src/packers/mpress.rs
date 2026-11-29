@@ -78,7 +78,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         .and_then(|finished| restore(image, &stub, &finished, origin));
 
     match unpacked {
-        Ok(unpacked) => Some(unpacked),
+        Ok(unpacked) => Some(unpacked.recognised_by("stub")),
         Err(refusal) => Some(Unpacked::refused(NAME, None, refusal)),
     }
 }

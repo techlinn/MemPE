@@ -7,12 +7,10 @@ use windows::Win32::System::Diagnostics::Debug::{
     CREATE_PROCESS_DEBUG_EVENT, ContinueDebugEvent, DEBUG_EVENT, DebugActiveProcessStop,
     EXCEPTION_DEBUG_EVENT, EXIT_PROCESS_DEBUG_EVENT, LOAD_DLL_DEBUG_EVENT,
 };
-use windows::Win32::System::Threading::{
-    OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME,
-};
+use windows::Win32::System::Threading::{OpenThread, SuspendThread, THREAD_SUSPEND_RESUME};
 
 use super::injected_handler::{self, InjectedHandler};
-use super::spawn::{ChildProcess, SUSPEND_FAILED};
+use super::spawn::{self, ChildProcess, SUSPEND_FAILED};
 use super::stop_point::Image;
 use super::thread_context::{self, ThreadContext};
 use super::{Flow, HostedDll, Policy, Threads, close, hide_debugger, prepare, pump, system_files};
@@ -72,40 +70,38 @@ impl Policy for Handoff<'_> {
     type Outcome = Detach;
 
     fn on_event(&mut self, event: &DEBUG_EVENT) -> AppResult<Next> {
-        let own = event.dwProcessId == self.child.pid;
-        self.threads.track(event, own);
+        self.threads.track(event);
 
         match event.dwDebugEventCode {
             CREATE_PROCESS_DEBUG_EVENT => {
-                let info = unsafe { event.u.CreateProcessInfo };
+                let info = unsafe { event.u.CreateProcessInfo }; // SAFETY: the event code picked this union member
                 close(info.hFile);
 
-                if own {
-                    self.teb = info.lpThreadLocalBase as usize;
+                self.teb = info.lpThreadLocalBase as usize;
+                hide_debugger::drop_compatibility_shims(self.process(), self.teb, self.kind)?;
 
-                    if self.library.is_none() {
-                        let image = prepare(self.process(), info.lpBaseOfImage as usize, false)?;
-                        self.image = Some(image);
-                    }
+                if self.library.is_none() {
+                    let image = prepare(self.process(), info.lpBaseOfImage as usize, false)?;
+                    self.image = Some(image);
                 }
             }
             LOAD_DLL_DEBUG_EVENT => {
-                let info = unsafe { event.u.LoadDll };
+                let info = unsafe { event.u.LoadDll }; // SAFETY: the event code picked this union member
                 let base = info.lpBaseOfDll as usize;
                 let wanted = self
                     .library
-                    .is_some_and(|library| library.is(info.hFile, self.process(), base));
+                    .is_some_and(|library| library.is_mapped_at(info.hFile, self.process(), base));
                 close(info.hFile);
 
-                if own && wanted && self.image.is_none() {
+                if wanted && self.image.is_none() {
                     return self.trap_library(base);
                 }
             }
-            EXIT_PROCESS_DEBUG_EVENT if own => {
-                let code = unsafe { event.u.ExitProcess }.dwExitCode;
+            EXIT_PROCESS_DEBUG_EVENT => {
+                let code = unsafe { event.u.ExitProcess }.dwExitCode; // SAFETY: the event code picked this union member
                 return Err(super::exited(code, "while windows was loading it"));
             }
-            EXCEPTION_DEBUG_EVENT if own => return self.exception(event),
+            EXCEPTION_DEBUG_EVENT => return self.exception(event),
             _ => {}
         }
 
@@ -133,7 +129,7 @@ impl Handoff<'_> {
     }
 
     fn exception(&mut self, event: &DEBUG_EVENT) -> AppResult<Next> {
-        let info = unsafe { event.u.Exception };
+        let info = unsafe { event.u.Exception }; // SAFETY: the event code picked this union member
         let code = info.ExceptionRecord.ExceptionCode;
         let address = info.ExceptionRecord.ExceptionAddress as usize;
         let breakpoint = code == EXCEPTION_BREAKPOINT || code == STATUS_WX86_BREAKPOINT;
@@ -222,7 +218,7 @@ impl Handoff<'_> {
         hide_debugger::clear_debugged_flag(self.process(), self.teb, image.kind)?;
         hide_debugger::clear_debug_heap_flags(self.process(), self.teb, image.kind)?;
         image.trap.arm(self.process());
-        unsafe { ResumeThread(held.raw()) };
+        spawn::resume(&held)?;
 
         Ok((handler, image))
     }

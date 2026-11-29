@@ -6,11 +6,11 @@ use crate::pe::parse::{MACHINE_AMD64, MACHINE_I386, parse_memory_image};
 use crate::pe::{
     BASERELOC_DIRECTORY, BOUND_IMPORT_DIRECTORY, DEBUG_DIRECTORY, DEBUG_ENTRY_SIZE,
     DEBUG_TYPE_OFFSET, EXPORT_DIRECTORY, FILE_CHARACTERISTICS_OFFSET, FILE_HEADER_SIZE,
-    GUARD_FLAGS_PE32, GUARD_FLAGS_PE32_PLUS, IMAGE_SCN_MEM_WRITE, IMPORT_DIRECTORY,
-    LOAD_CONFIG_DIRECTORY, MACHINE_OFFSET, MAX_IMPORT_DESCRIPTORS, MAX_IMPORTS, MAX_RELOCATIONS,
-    OPTIONAL_SIZE_OFFSET, PE_SIGNATURE, PeImage, PeKind, PeModel, RELOCATION_HIGH, RELOCATION_LOW,
-    RELOCS_STRIPPED, RESOURCE_DIRECTORY, Rva, SECTION_ALIGNMENT_OFFSET, SECTION_COUNT_OFFSET,
-    SECTION_HEADER_SIZE, SECTION_RVA_OFFSET, SectionModel, TIMESTAMP_OFFSET,
+    GUARD_FLAGS_PE32, GUARD_FLAGS_PE32_PLUS, IMPORT_DIRECTORY, LOAD_CONFIG_DIRECTORY,
+    MACHINE_OFFSET, MAX_IMPORT_DESCRIPTORS, MAX_IMPORTS, MAX_RELOCATIONS, OPTIONAL_SIZE_OFFSET,
+    PE_SIGNATURE, PeImage, PeKind, PeModel, RELOCATION_HIGH, RELOCATION_LOW, RELOCS_STRIPPED,
+    RESOURCE_DIRECTORY, Rva, SECTION_ALIGNMENT_OFFSET, SECTION_COUNT_OFFSET, SECTION_HEADER_SIZE,
+    SECTION_RVA_OFFSET, SectionModel, TIMESTAMP_OFFSET,
 };
 use crate::unpack::tables::{
     DEBUG_TYPE_CODEVIEW, Restoration, codeview_entry, export_forwarders, exports_intact,
@@ -145,7 +145,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         .and_then(|header| header.version.clone())
         .or_else(|| find_pack_header(file?)?.version); // header overwritten in memory
 
-    let marked = stub_finished(model);
+    let marked = first_section_write_cleared(model);
     let expects_completion_mark = stub.as_ref().is_some_and(|stub| stub.marks_completion)
         && matches!(origin.headers, HeaderSource::Memory);
     let ready = marked || (!expects_completion_mark && first_section_filled(bytes, model));
@@ -163,18 +163,27 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     };
 
     match outcome {
-        Ok(unpacked) => Some(unpacked),
+        Ok(mut unpacked) => {
+            let report = &mut unpacked.findings.report;
+            if stub.is_some() {
+                report.recognised_by("stub");
+            }
+            if pack_header.is_some() {
+                report.recognised_by("pack_header");
+            }
+            Some(unpacked)
+        }
         Err(refusal) => stub
             .is_some_and(|stub| stub.recognised)
             .then(|| Unpacked::refused(NAME, version, refusal)),
     }
 }
 
-fn stub_finished(model: &PeModel) -> bool {
+fn first_section_write_cleared(model: &PeModel) -> bool {
     model
         .sections
         .first()
-        .is_some_and(|section| section.characteristics() & IMAGE_SCN_MEM_WRITE == 0)
+        .is_some_and(|section| !section.is_writable())
 }
 
 fn first_section_filled(bytes: &[u8], model: &PeModel) -> bool {
@@ -289,7 +298,7 @@ fn restore_from(
         report.restored(Part::EntryPoint);
     }
 
-    let imports = restore_imports(image.bytes(), names, &extra, image_start, &mut report);
+    let imports = imports_from_upx_list(image.bytes(), names, &extra, image_start, &mut report);
 
     if !matches!(imports, PackerImports::Intact) {
         restored_model.clear_directory(&mut restored, BOUND_IMPORT_DIRECTORY);
@@ -321,7 +330,7 @@ fn import_names(image: &PeImage<'_>, stub: Option<&Stub>, image_start: usize) ->
         })
 }
 
-fn restore_imports(
+fn imports_from_upx_list(
     bytes: &[u8],
     names: Option<usize>,
     extra: &ExtraFields,
@@ -706,7 +715,10 @@ fn read_extra_fields(
 }
 
 fn exact_trailer(restored: &[u8], fields_end: usize, offset_field: u32) -> Option<u32> {
-    (0..MAX_EXACT_GAP).find_map(|gap| {
+    let last_whole = restored
+        .len()
+        .checked_sub(fields_end.checked_add(EXACT_TRAILER + 4)?)?; // the trailer must fit
+    (0..MAX_EXACT_GAP.min(last_whole + 1)).find_map(|gap| {
         let trailer = fields_end.checked_add(gap)?;
         let stored_gap = read_u32(restored, trailer.checked_add(EXACT_GAP_OFFSET)?).ok()? as usize;
         let offset = read_u32(restored, trailer.checked_add(EXACT_TRAILER)?).ok()?;
@@ -1006,15 +1018,13 @@ fn restore_debug_directory(
             table.get_mut(..rebuilt.len())?.copy_from_slice(&rebuilt);
             Some(())
         });
-    match written {
-        Some(()) if !rebuilt.is_empty() => {
-            let _ = model.set_directory(restored, DEBUG_DIRECTORY, start, rebuilt.len());
-            match codeview {
-                Some(_) => report.inferred(Part::DebugDirectory, "only_codeview_record"),
-                None => report.restored(Part::DebugDirectory),
-            }
-        }
-        _ => _ = model.clear_directory(restored, DEBUG_DIRECTORY),
+    let declared = written
+        .filter(|()| !rebuilt.is_empty())
+        .and_then(|()| model.set_directory(restored, DEBUG_DIRECTORY, start, rebuilt.len()));
+    match (declared, codeview) {
+        (Some(()), Some(_)) => report.inferred(Part::DebugDirectory, "only_codeview_record"),
+        (Some(()), None) => report.restored(Part::DebugDirectory),
+        (None, _) => _ = model.clear_directory(restored, DEBUG_DIRECTORY),
     }
 
     if erased > usize::from(codeview.is_some()) {

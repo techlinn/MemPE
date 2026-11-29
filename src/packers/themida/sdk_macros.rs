@@ -1,10 +1,11 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind};
+use iced_x86::{Instruction, Mnemonic, OpKind};
 
 use super::demutation::{UnmutatedRegions, entries, referenced_starts, region};
 use super::{Functions, Packed};
+use crate::packers::oreans::same_register_move;
 use crate::pe::bytes::{read_u16, write_u16};
 use crate::pe::{DYNAMIC_BASE, PeKind};
 use crate::unpack::tables::{SectionKind, place_table};
@@ -186,7 +187,7 @@ fn hidden_strings(restored: &[u8], packed: &Packed<'_>) -> EngineCalls {
         };
         let rebuildable = match (value.handover, runner.bits) {
             (_, 32) => true,
-            (Handover::Register(_), _) => filler_at(restored, branch.site + REL32_LEN, runner.bits),
+            (Handover::Register(_), _) => same_register_move(restored, branch.site + REL32_LEN),
             (Handover::Pushed, _) => false,
         };
         let hidden = string_bytes(&value.data)
@@ -322,12 +323,6 @@ fn string_load(string: &Hidden, kind: PeKind, site: usize, text: usize) -> Optio
             .concat()
         }
     })
-}
-
-fn filler_at(bytes: &[u8], at: usize, bits: u32) -> bool {
-    bytes
-        .get(at..at + FILLER_LEN)
-        .is_some_and(|window| self_move(&Decoder::new(bits, window, DecoderOptions::NONE).decode()))
 }
 
 fn self_move(insn: &Instruction) -> bool {

@@ -38,6 +38,14 @@ const NOPS: [&[u8]; 9] = [
     &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
 ];
 
+pub(crate) fn intel_nop(length: usize) -> &'static [u8] {
+    length
+        .checked_sub(1)
+        .and_then(|index| NOPS.get(index))
+        .copied()
+        .unwrap_or_default()
+}
+
 pub(crate) fn nop_fill(bytes: &mut [u8]) {
     let mut at = 0;
     while at < bytes.len() {

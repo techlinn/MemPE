@@ -82,6 +82,7 @@ fn recognised(image: &PeImage<'_>) -> bool {
 }
 
 fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
+    imports::forget_wrappers();
     let model = image.model();
     let layout = Layout::of(image)?;
     let bits = model.kind.bits();
@@ -94,7 +95,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     let cleaned = demutation::clean_in_place(&mut restored, &layout.code, &payload, &named);
     let code: Vec<Range<usize>> = layout.code.iter().chain(&cleaned.code).cloned().collect();
     let linked = imported_dlls(image);
-    let mut found = imports::resolve(
+    let mut found = imports::recover_imports(
         &restored,
         &layout,
         &code,
@@ -106,8 +107,9 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
 
     let stubs_confirmed = !found.resolved.is_empty(); // a branch into them reached an export
     let mutated = !cleaned.functions.is_empty();
-    let confirmed =
-        stubs_confirmed || (layout.vmp_marks && (mutated || loader_bound(image, origin, &layout)));
+    let bound =
+        !stubs_confirmed && !mutated && layout.vmp_marks && loader_bound(image, origin, &layout);
+    let confirmed = stubs_confirmed || (layout.vmp_marks && (mutated || bound));
     if !confirmed {
         return layout.vmp_marks.then(|| {
             let mut detected = Unpacked::detected_only(NAME, None, UNCONFIRMED);
@@ -116,6 +118,16 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         });
     }
 
+    for (fired, basis) in [
+        (stubs_confirmed, "import_stub_runs"),
+        (layout.vmp_marks, "section_marks"),
+        (mutated, "mutated_code"),
+        (bound, "loader_layout"),
+    ] {
+        if fired {
+            report.recognised_by(basis);
+        }
+    }
     describe_mutated(&cleaned, &mut report);
     let x64 = model.kind == PeKind::Pe32Plus;
     let msvc = compiler_entry(&restored, model, &layout.code, origin.base)
@@ -148,7 +160,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         base: origin.base,
     }
     .restore(&mut restored, &mut report);
-    restore_entry(&mut restored, model, &layout, origin.base, &mut report);
+    restore_entry(&mut restored, model, &layout, origin, &mut report);
 
     if mutated {
         report.fact("sections_kept", "mutated_code");
@@ -244,7 +256,12 @@ fn describe_imports(
         (true, _, _) => report.failed_with(Part::Imports, "none_resolved"),
     }
 
-    let resolved = found.resolved.len();
+    let unpatched = rebuilt.map_or(0, |rebuilt| rebuilt.unpatched);
+    let resolved = found.resolved.len() - unpatched;
+    if unpatched > 0 {
+        report.partly_failed(Part::Imports, "sites_unpatched");
+        report.fact("sites_left_unpatched", unpatched);
+    }
     if found.placed_by_branches > 0 {
         report.fact("tail_jumps_placed", found.placed_by_branches);
     }
@@ -284,10 +301,17 @@ fn restore_entry(
     restored: &mut [u8],
     model: &PeModel,
     layout: &Layout,
-    base: usize,
+    origin: &Origin<'_>,
     report: &mut PackerReport,
 ) {
-    let Some(entry) = compiler_entry(restored, model, &layout.code, base) else {
+    let compiled = compiler_entry(restored, model, &layout.code, origin.base)
+        .map(|entry| (entry, "compiler_startup"));
+    let found = compiled.or_else(|| {
+        origin
+            .launch_entry(&layout.code)
+            .map(|entry| (entry, "first_program_code"))
+    });
+    let Some((entry, found_by)) = found else {
         report.failed_with(Part::EntryPoint, "no_compiler_entry");
         return;
     };
@@ -296,7 +320,7 @@ fn restore_entry(
         .ok()
         .and_then(|entry| write_u32(restored, model.entry_point_offset, entry).ok());
     match written {
-        Some(()) => report.inferred(Part::EntryPoint, "compiler_startup"),
+        Some(()) => report.inferred(Part::EntryPoint, found_by),
         None => report.failed_with(Part::EntryPoint, "entry_over_field"),
     }
 }
@@ -482,22 +506,6 @@ fn drop_sections(
         report.fact("sections_dropped_kib", dropped / 1024);
     }
     true
-}
-
-pub(crate) fn resource_apis_hooked(bytes: &[u8]) -> bool {
-    const RESOURCE_APIS: [&str; 2] = ["LdrFindResource_U", "LdrAccessResource"];
-
-    let hooked = |function: usize| {
-        let jumps = bytes
-            .get(function..function.saturating_add(REL32_LEN))
-            .is_some_and(|code| code[0] == JUMP_REL32);
-        jumps && rel32_target(bytes, function).is_none_or(|target| target >= bytes.len()) // resource protection hooks ntdll
-    };
-
-    RESOURCE_APIS
-        .iter()
-        .filter_map(|api| crate::pe::export_rva(bytes, api))
-        .any(hooked)
 }
 
 pub(super) struct Vmprotect;

@@ -32,6 +32,7 @@ pub(crate) struct ExportStats {
 #[derive(Default)]
 pub(crate) struct ExportIndex {
     addresses: HashMap<usize, Exported>,
+    by_name: HashMap<(String, String), usize>, // lowercase module, export name
     image_ranges: Vec<Range<usize>>,
     variables: HashSet<usize>,
     stats: ExportStats,
@@ -41,6 +42,14 @@ pub(crate) struct ExportIndex {
 struct Exported {
     symbols: Vec<ExportSymbol>, // by module name, ordinal, then name-table order
     importers: HashMap<String, usize>,
+    resolution: Option<Resolution>, // worked out once the index settles
+}
+
+#[derive(Clone, Copy)]
+struct Resolution {
+    symbol: usize,
+    ambiguous: bool,
+    aliased: bool,
 }
 
 struct ForwardedExport {
@@ -157,6 +166,42 @@ impl Exported {
     }
 
     // strict majority of the importing modules, else table order
+    fn resolve(&self) -> Option<Resolution> {
+        let best = self.symbols.iter().map(naming_class).max()?;
+        let top: Vec<&ExportSymbol> = self
+            .symbols
+            .iter()
+            .filter(|symbol| naming_class(symbol) == best)
+            .collect();
+
+        let module = &top.first()?.module; // name order, never load order
+        let own: Vec<&ExportSymbol> = top
+            .iter()
+            .copied()
+            .filter(|symbol| symbol.module.eq_ignore_ascii_case(module))
+            .collect();
+        let symbol = self.preferred(&own)?;
+
+        let rival_name = top.iter().any(|other| {
+            modules_differ(other, symbol) && !own.iter().any(|mine| mine.name == other.name)
+        });
+        let ambiguous = rival_name || definitions_conflict(&self.symbols);
+        let aliased = !ambiguous
+            && self
+                .symbols
+                .iter()
+                .any(|other| is_another_pick(other, symbol, best));
+
+        Some(Resolution {
+            symbol: self
+                .symbols
+                .iter()
+                .position(|other| std::ptr::eq(other, symbol))?,
+            ambiguous,
+            aliased,
+        })
+    }
+
     fn preferred<'a>(&self, candidates: &[&'a ExportSymbol]) -> Option<&'a ExportSymbol> {
         let best = candidates.iter().map(|symbol| naming_class(symbol)).max()?;
         let ranked: Vec<&ExportSymbol> = candidates
@@ -282,6 +327,16 @@ impl ExportIndex {
                 *count = count.saturating_add(1);
             }
         }
+
+        for (address, exported) in &mut self.addresses {
+            exported.resolution = exported.resolve();
+            for symbol in &exported.symbols {
+                if let Some(name) = &symbol.name {
+                    let key = (symbol.module.to_ascii_lowercase(), name.clone());
+                    self.by_name.entry(key).or_insert(*address);
+                }
+            }
+        }
     }
 
     pub(crate) fn stats(&self) -> ExportStats {
@@ -304,35 +359,12 @@ impl ExportIndex {
 
     pub(crate) fn resolve(&self, address: usize) -> Option<Resolved<'_>> {
         let exported = self.addresses.get(&address)?;
-        let best = exported.symbols.iter().map(naming_class).max()?;
-        let top: Vec<&ExportSymbol> = exported
-            .symbols
-            .iter()
-            .filter(|symbol| naming_class(symbol) == best)
-            .collect();
-
-        let module = &top.first()?.module; // name order, never load order
-        let own: Vec<&ExportSymbol> = top
-            .iter()
-            .copied()
-            .filter(|symbol| symbol.module.eq_ignore_ascii_case(module))
-            .collect();
-        let symbol = exported.preferred(&own)?;
-
-        let rival_name = top.iter().any(|other| {
-            modules_differ(other, symbol) && !own.iter().any(|mine| mine.name == other.name)
-        });
-        let ambiguous = rival_name || definitions_conflict(&exported.symbols);
-        let aliased = !ambiguous
-            && exported
-                .symbols
-                .iter()
-                .any(|other| is_another_pick(other, symbol, best));
+        let resolution = exported.resolution?;
 
         Some(Resolved {
-            symbol,
-            ambiguous,
-            aliased,
+            symbol: exported.symbols.get(resolution.symbol)?,
+            ambiguous: resolution.ambiguous,
+            aliased: resolution.aliased,
         })
     }
 
@@ -374,15 +406,8 @@ impl ExportIndex {
     }
 
     pub(crate) fn address_of(&self, module: &str, name: &str) -> Option<usize> {
-        self.addresses
-            .iter()
-            .find(|(_, exported)| {
-                exported.symbols.iter().any(|symbol| {
-                    symbol.module.eq_ignore_ascii_case(module)
-                        && symbol.name.as_deref() == Some(name)
-                })
-            })
-            .map(|(address, _)| *address)
+        let key = (module.to_ascii_lowercase(), name.to_owned());
+        self.by_name.get(&key).copied()
     }
 
     pub(crate) fn names_at(&self, address: usize) -> impl Iterator<Item = &str> {
@@ -738,7 +763,9 @@ fn name_entry(bytes: &[u8], header: &ExportHeader, index: usize) -> Option<(u32,
 fn export_names(bytes: &[u8], header: &ExportHeader) -> Option<HashMap<usize, Vec<String>>> {
     let mut names = HashMap::<usize, Vec<String>>::new();
     for index in 0..header.name_count {
-        let (name_rva, slot) = name_entry(bytes, header, index)?;
+        let Some((name_rva, slot)) = name_entry(bytes, header, index) else {
+            break; // a cut name table keeps the names before the cut
+        };
 
         if slot >= header.function_count {
             continue;

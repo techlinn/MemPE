@@ -11,9 +11,11 @@ use super::imports;
 use crate::unpack::Origin;
 use crate::unpack::x86::branches::{
     CALL_REL32, JUMP_REL32, REL32_LEN, STATUS_RFLAGS, decode_at, fixed_address, is_near_immediate,
-    near_jump, rel32_target, relative, signed,
+    near_jump, rel32_sites, rel32_target, relative, signed,
 };
-use crate::unpack::x86::opcodes::{LEA, MODRM_DISP32, MODRM_DISP32_MASK, REX_W, REX_WR, nop_fill};
+use crate::unpack::x86::opcodes::{
+    LEA, MODRM_DISP32, MODRM_DISP32_MASK, MOV_REG_IMM32, REX_W, REX_WR, nop_fill,
+};
 use crate::unpack::x86::{EntryKind, StubExit, call_returns, entry_kind};
 
 const GPR_COUNT: usize = 16;
@@ -28,7 +30,6 @@ const REX: Range<u8> = 0x40..0x50;
 const RIP_LEA_LEN: usize = 7; // rex.w 8d modrm disp32
 const NORETURN_INSNS: usize = 4096;
 const PROLOGUE_INSNS: usize = 32;
-const MOV_EAX_IMM32: u8 = 0xB8;
 const MOV_EAX_IMM32_LEN: usize = 5;
 const NORETURN_DEPTH: u32 = 4;
 const NORETURN_APIS: [&str; 18] = [
@@ -363,7 +364,7 @@ impl<'a> Payload<'a> {
 #[derive(Default)]
 pub(super) struct Cleaned {
     pub(super) functions: Vec<usize>,
-    pub(super) machine_entries: Vec<usize>,
+    pub(super) machine_entries: BTreeSet<usize>,
     pub(super) junk: usize,
     pub(super) restored: usize,
     pub(super) rets_inlined: usize,
@@ -443,7 +444,7 @@ pub(super) fn clean_in_place(
             true => {
                 functions.insert(base + target as u64);
             }
-            false => cleaned.machine_entries.push(target),
+            false => _ = cleaned.machine_entries.insert(target),
         }
     }
 
@@ -458,7 +459,7 @@ pub(super) fn clean_in_place(
     let mut walked: HashSet<usize> = HashSet::new();
     loop {
         while let Some(entry) = work.pop() {
-            let function = decode(entry, payload, &functions);
+            let function = walk_function(entry, payload, &functions);
             let pushed = pushed_before.get(&entry).copied().unwrap_or(0);
             if !keeps_its_stack(&function, entry, pushed, payload.bits) {
                 functions.remove(&entry);
@@ -626,7 +627,7 @@ fn disputed(decoded: &BTreeMap<u64, Instruction>) -> Vec<u64> {
     clashes
 }
 
-fn decode(entry: u64, payload: &Payload<'_>, functions: &BTreeSet<u64>) -> Function {
+fn walk_function(entry: u64, payload: &Payload<'_>, functions: &BTreeSet<u64>) -> Function {
     let mut function = Function {
         insns: BTreeMap::new(),
         succ: BTreeMap::new(),
@@ -737,7 +738,7 @@ fn probed_frame(image: &[u8], at: usize, insn: &Instruction) -> Option<i64> {
         && insn.op1_register() == Register::RAX;
     let call = at.checked_sub(REL32_LEN)?;
     let mov = call.checked_sub(MOV_EAX_IMM32_LEN)?;
-    let shaped = image.get(call) == Some(&CALL_REL32) && image.get(mov) == Some(&MOV_EAX_IMM32);
+    let shaped = image.get(call) == Some(&CALL_REL32) && image.get(mov) == Some(&MOV_REG_IMM32);
     let size: [u8; 4] = image.get(mov + 1..call)?.try_into().ok()?;
     (sub_rax && shaped).then(|| -i64::from(u32::from_le_bytes(size)))
 }
@@ -966,10 +967,7 @@ fn returns_at(payload: &Payload<'_>, insn: &Instruction) -> Option<Instruction> 
 // random bytes after an entry jmp desync a linear decode
 fn jump_targets(image: &[u8], code: &[Range<usize>], payload: &Payload<'_>) -> Vec<(usize, usize)> {
     let base = payload.base();
-    code.iter()
-        .flat_map(|range| range.clone())
-        .filter(|site| image.get(*site) == Some(&JUMP_REL32))
-        .filter_map(|site| Some((site, rel32_target(image, site)?)))
+    rel32_sites(image, code, &[JUMP_REL32])
         .filter(|(_, target)| payload.contains(base + *target as u64))
         .collect()
 }

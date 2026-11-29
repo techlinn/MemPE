@@ -45,17 +45,18 @@ pub(crate) fn render_launch(console: &Console, path: &Path, session: &Session) {
         stop.replace('_', " "),
         session.stop.rva
     ));
-    console.debug(
-        "launch",
-        &[
-            kv("file", path.display()),
-            kv("stop", stop),
-            kv("rva", format_args!("0x{:08X}", session.stop.rva)),
-            kv("basis", basis),
-            kv("method", method),
-            kv("ms", elapsed),
-        ],
-    );
+    let mut fields = vec![
+        kv("file", path.display()),
+        kv("stop", stop),
+        kv("rva", format_args!("0x{:08X}", session.stop.rva)),
+        kv("basis", basis),
+        kv("method", method),
+    ];
+    if session.splash_clicked {
+        fields.push(kv("splash", "clicked"));
+    }
+    fields.push(kv("ms", elapsed));
+    console.debug("launch", &fields);
 }
 
 pub(crate) fn render_target(console: &Console, target: &TargetProcess) {
@@ -223,6 +224,9 @@ fn render_packer(console: &Console, packer: &PackerReport, is_main: bool) {
     let mut fields = vec![kv("id", packer.packer.key())];
     if let Some(version) = &packer.version {
         fields.push(kv("version", version));
+    }
+    if !packer.evidence.is_empty() {
+        fields.push(kv("evidence", packer.evidence.join("+")));
     }
     fields.push(kv("path", "module"));
     console.debug("packer", &fields);

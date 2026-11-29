@@ -6,7 +6,6 @@ mod regions;
 mod wait_until_stable;
 
 use std::collections::BTreeMap;
-use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,8 +16,8 @@ use self::hidden_images::{
     headerless_live_code, read_allocations, readable_non_image_allocations, unlock_regions,
 };
 use self::images::{
-    ImageGroup, annotate_images, group_images, image_bases, main_base_conflict, mapped_file_name,
-    read_image, resolve_main_base,
+    ImageGroup, annotate_images, group_images, image_bases, main_base_conflict, read_image,
+    resolve_main_base,
 };
 use self::page_coverage::measure_image_pages;
 use self::regions::{
@@ -43,15 +42,6 @@ const MAX_RAW_REGION_BYTES: usize = 512 * 1024 * 1024;
 pub(crate) enum AcquisitionMode {
     PssClone,
     LiveRead,
-}
-
-impl Display for AcquisitionMode {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::PssClone => formatter.write_str("PSS snapshot"),
-            Self::LiveRead => formatter.write_str("live process read"),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

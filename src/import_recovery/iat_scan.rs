@@ -205,8 +205,9 @@ fn close_segment(
     plan: &mut ImportPlan,
 ) {
     if matches!(source, ImportSource::Attested | ImportSource::Packer) {
-        plan.unresolved_table_slots = plan
-            .unresolved_table_slots
+        plan.counts.lost_import_slots = plan
+            .counts
+            .lost_import_slots
             .saturating_add(segment.unresolved); // unbound delay slots are counted apart
     }
 
@@ -222,7 +223,7 @@ fn close_segment(
         let whole = segment.unresolved == 0 && segment.ambiguous == 0;
         let refusal = match (stored, whole && is_one_module(&segment.entries)) {
             (true, _) => Some(&mut plan.counts.runtime_lookup_slots),
-            (false, false) => Some(&mut plan.refused_scanned_slots),
+            (false, false) => Some(&mut plan.counts.lost_import_slots),
             (false, true) => None,
         };
 
@@ -266,7 +267,7 @@ pub(super) fn append_groups(
             .as_deref()
             .is_some_and(|own| own.eq_ignore_ascii_case(&symbol.module))
         {
-            plan.own_module_slots = plan.own_module_slots.saturating_add(1);
+            plan.counts.lost_import_slots = plan.counts.lost_import_slots.saturating_add(1);
             continue;
         }
 

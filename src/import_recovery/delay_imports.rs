@@ -51,7 +51,9 @@ pub(super) fn scan_delay_imports(
             break;
         }
 
-        let Some((start, end)) = delay_table_range(memory, descriptor, width, &mut budget) else {
+        let Some((start, end)) =
+            delay_table_range(memory, descriptor, width, observed_base, &mut budget)
+        else {
             plan.counts.skipped_delay_descriptors =
                 plan.counts.skipped_delay_descriptors.saturating_add(1);
             continue;
@@ -105,17 +107,24 @@ fn delay_table_range(
     memory: &[u8],
     descriptor: &[u8],
     width: usize,
+    base: usize,
     budget: &mut usize,
 ) -> Option<(usize, usize)> {
-    // without the flag the fields are vc6-era virtual addresses
-    if read_u32(descriptor, DELAY_ATTRIBUTES_OFFSET)? & DELAY_ATTRIBUTES_RVA_BASED == 0 {
-        return None;
-    }
+    // without the flag the fields are vc6/delphi addresses, relocated with the image
+    let rva_based =
+        read_u32(descriptor, DELAY_ATTRIBUTES_OFFSET)? & DELAY_ATTRIBUTES_RVA_BASED != 0;
+    let field = |offset: usize| {
+        let value = read_u32(descriptor, offset)? as usize;
+        match rva_based {
+            true => Some(value),
+            false => value.checked_sub(base),
+        }
+    };
 
-    read_printable_name(memory, read_u32(descriptor, DELAY_NAME_OFFSET)? as usize)?;
+    read_printable_name(memory, field(DELAY_NAME_OFFSET)?)?;
 
-    let iat_rva = read_u32(descriptor, DELAY_IAT_OFFSET)? as usize;
-    let int_rva = read_u32(descriptor, DELAY_INT_OFFSET)? as usize;
+    let iat_rva = field(DELAY_IAT_OFFSET)?;
+    let int_rva = field(DELAY_INT_OFFSET)?;
     if iat_rva == 0
         || int_rva == 0
         || !iat_rva.is_multiple_of(width)

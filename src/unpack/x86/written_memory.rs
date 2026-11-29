@@ -41,7 +41,22 @@ impl Overlay {
     }
 
     pub(super) fn any_in(&self, range: Range<u64>) -> bool {
-        range.into_iter().any(|address| self.get(address).is_some())
+        if range.is_empty() {
+            return false;
+        }
+
+        (range.start / PAGE..=(range.end - 1) / PAGE).any(|number| {
+            let Some(page) = self.pages.get(&number) else {
+                return false;
+            };
+            let from = range.start.max(number * PAGE) - number * PAGE;
+            let to = range.end.min((number + 1) * PAGE) - number * PAGE;
+            (from..to).any(|at| page.written[at as usize / 64] >> (at % 64) & 1 == 1)
+        })
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.pages.is_empty()
     }
 
     pub(super) fn into_writes(self) -> impl Iterator<Item = (u64, u8)> {

@@ -6,6 +6,7 @@ mod hide_debugger;
 mod injected_handler;
 mod remote_memory;
 mod spawn;
+mod splash_screen;
 mod stop_point;
 mod syscall_hooks;
 mod system_files;
@@ -31,6 +32,7 @@ use windows::Win32::System::Threading::{
 use self::debug_loop::Debuggee;
 use self::execute_trap::Trap;
 use self::spawn::ChildProcess;
+use self::splash_screen::Splash;
 use self::stop_point::Image;
 pub(crate) use self::stop_point::{Reached, Stop};
 use crate::packers::LayoutBasis;
@@ -56,12 +58,14 @@ pub(crate) struct Session {
     pub(crate) basis: LayoutBasis,
     pub(crate) method: Method,
     pub(crate) elapsed: Duration,
+    pub(crate) splash_clicked: bool,
 }
 
 struct Stopped {
     stop: Stop,
     span: Range<usize>,
     basis: LayoutBasis,
+    splash_clicked: bool,
 }
 
 impl Session {
@@ -86,6 +90,7 @@ impl Session {
             Reached::EntryPoint => EntryPointRva::observed(self.stop.rva),
             Reached::ThroughPacker => EntryPointRva::handed_over(self.stop.rva),
         }
+        .map(|entry| entry.shaped_like_callback(self.stop.callback_shaped))
     }
 }
 
@@ -101,7 +106,7 @@ pub(crate) fn launch(path: &Path, timeout: Duration) -> AppResult<Session> {
 fn start(path: &Path, timeout: Duration) -> AppResult<AppResult<Session>> {
     let started = Instant::now();
     let subject = Subject::read(path)?;
-    system_files::system_folders()?;
+    system_files::require_system_folders()?;
 
     let library = match subject.library {
         true => Some(HostedDll::new(path)?),
@@ -141,6 +146,7 @@ fn start(path: &Path, timeout: Duration) -> AppResult<AppResult<Session>> {
         basis: stopped.basis,
         method,
         elapsed: started.elapsed(),
+        splash_clicked: stopped.splash_clicked,
     }))
 }
 
@@ -209,12 +215,14 @@ fn stop_with_injected_handler(
 ) -> AppResult<Stopped> {
     let (handler, mut image) = handler_setup::run(child, library, kind, deadline)?;
     let _lead = PriorityLead::over(child);
-    let stop = handler.wait_for_stop(child, &mut image, deadline)?;
+    let mut splash = Splash::new(child.pid);
+    let stop = handler.wait_for_stop(child, &mut image, &mut splash, deadline)?;
 
     Ok(Stopped {
         stop,
         span: image.span,
         basis: image.basis,
+        splash_clicked: splash.clicked,
     })
 }
 
@@ -283,7 +291,7 @@ impl HostedDll {
         })
     }
 
-    fn is(&self, file: HANDLE, process: HANDLE, base: usize) -> bool {
+    fn is_mapped_at(&self, file: HANDLE, process: HANDLE, base: usize) -> bool {
         if !file.is_invalid() {
             return FileIdentity::of(file) == Some(self.identity);
         }
@@ -361,14 +369,14 @@ fn pump<P: Policy>(
 struct Threads(HashMap<u32, HANDLE>);
 
 impl Threads {
-    fn track(&mut self, event: &DEBUG_EVENT, own: bool) {
+    fn track(&mut self, event: &DEBUG_EVENT) {
         match event.dwDebugEventCode {
-            CREATE_PROCESS_DEBUG_EVENT if own => {
-                let thread = unsafe { event.u.CreateProcessInfo }.hThread;
+            CREATE_PROCESS_DEBUG_EVENT => {
+                let thread = unsafe { event.u.CreateProcessInfo }.hThread; // SAFETY: the event code picked this union member
                 self.0.insert(event.dwThreadId, thread);
             }
-            CREATE_THREAD_DEBUG_EVENT if own => {
-                let thread = unsafe { event.u.CreateThread }.hThread;
+            CREATE_THREAD_DEBUG_EVENT => {
+                let thread = unsafe { event.u.CreateThread }.hThread; // SAFETY: the event code picked this union member
                 self.0.insert(event.dwThreadId, thread);
             }
             EXIT_THREAD_DEBUG_EVENT => {

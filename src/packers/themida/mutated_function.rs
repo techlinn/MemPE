@@ -71,7 +71,7 @@ impl Body {
     }
 }
 
-pub(super) fn decode(
+pub(super) fn recover_blocks(
     image: &[u8],
     base: u64,
     bits: u32,

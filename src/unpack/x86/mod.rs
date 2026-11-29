@@ -16,7 +16,8 @@ pub(crate) use block_effects::{FlagsAfter, Outcomes, Probe, Trial};
 pub(crate) use byte_patterns::{find_pattern, find_patterns, hex, pattern_at};
 pub(crate) use context_save::{EntryKind, call_returns, entry_kind, saves_context};
 pub(crate) use emulator::{
-    Failure, Flow, RSP, SEEDS, StubExit, gpr_count, mask, resolve, same_behaviour, stub_exit,
+    Failure, Flow, RSP, SEEDS, StubExit, gpr_count, mask, run_import_stub, same_behaviour,
+    stub_exit,
 };
 pub(crate) use step_budget::metered;
 pub(crate) use stub_runner::{

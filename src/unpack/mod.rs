@@ -5,6 +5,7 @@ pub(crate) mod wrapped_imports;
 pub(crate) mod x86;
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
@@ -12,12 +13,12 @@ use std::path::Path;
 
 pub(crate) use packer_report::{PackerId, PackerReport, Part, State};
 
+use crate::pe::PeModel;
 use crate::pe::ProcessMemory;
 use crate::pe::bytes::read_pointer;
 use crate::pe::exports::ExportIndex;
 pub(crate) use crate::pe::import_list::{ImportedFunction, ModuleImports, NameHint, NameHints};
 use crate::pe::parse::{parse_disk_image, parse_memory_image};
-use crate::pe::{IMAGE_SCN_MEM_WRITE, PeModel};
 
 pub(crate) use x86::{find_pattern, find_patterns, hex, pattern_at};
 
@@ -36,6 +37,8 @@ pub(crate) struct Origin<'a> {
     pub(crate) exports: &'a ExportIndex,
     pub(crate) memory: &'a ProcessMemory<'a>,
     pub(crate) disk: OnceCell<Option<Vec<u8>>>,
+    pub(crate) program_start: Option<usize>, // launch stop, rva
+    pub(crate) hooked_exports: OnceCell<HashMap<u64, Option<u64>>>, // hook landing to the export it hooks
 }
 
 pub(crate) fn file_base(file: &[u8], model: &PeModel) -> Option<usize> {
@@ -43,6 +46,12 @@ pub(crate) fn file_base(file: &[u8], model: &PeModel) -> Option<usize> {
 }
 
 impl Origin<'_> {
+    // last resort for a packer that found no entry: no runtime shape vouches for it
+    pub(crate) fn launch_entry(&self, code: &[Range<usize>]) -> Option<usize> {
+        self.program_start
+            .filter(|start| code.iter().any(|range| range.contains(start)))
+    }
+
     pub(crate) fn read_file(&self) -> Option<&[u8]> {
         let read = || {
             let file = File::open(self.file?).ok()?;
@@ -64,25 +73,16 @@ impl Origin<'_> {
 
     // packers may rewrite section flags after mapping
     pub(crate) fn writable_sections(&self, memory: &PeModel) -> Vec<Range<usize>> {
-        let writable = |model: &PeModel| -> Vec<Range<usize>> {
-            model
-                .sections
-                .iter()
-                .filter(|section| section.characteristics() & IMAGE_SCN_MEM_WRITE != 0)
-                .map(|section| section.range())
-                .collect()
-        };
-
         let file = self
             .read_file()
             .and_then(|file| parse_disk_image(file).ok());
         let mapped = file
             .as_ref()
             .filter(|disk| disk.model().image_size == memory.image_size)
-            .map(|disk| writable(disk.model()))
+            .map(|disk| disk.model().writable_ranges())
             .unwrap_or_default();
 
-        let mut sections = writable(memory);
+        let mut sections = memory.writable_ranges();
         sections.extend(mapped);
         sections
     }
@@ -105,6 +105,11 @@ pub(crate) struct Unpacked {
 impl Unpacked {
     pub(crate) fn refused(packer: PackerId, version: Option<String>, refusal: Refusal) -> Self {
         Self::detected_only(packer, version, refusal.0)
+    }
+
+    pub(crate) fn recognised_by(mut self, basis: &'static str) -> Self {
+        self.findings.report.recognised_by(basis);
+        self
     }
 
     pub(crate) fn restored(

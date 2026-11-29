@@ -1,12 +1,13 @@
+use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 
 pub(crate) type AppResult<T> = Result<T, AppError>;
 
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct AppError(String);
+pub(crate) struct AppError(Cow<'static, str>); // fixed messages cost no allocation
 
 impl AppError {
-    pub(crate) fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<Cow<'static, str>>) -> Self {
         Self(message.into())
     }
 }

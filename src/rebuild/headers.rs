@@ -7,6 +7,7 @@ use crate::pe::DOS_MAGIC;
 use crate::pe::bytes::{read_u16, read_u32, write_pointer, write_u16, write_u32};
 use crate::pe::parse::parse_disk_image;
 use crate::pe::{DOS_LFANEW_OFFSET, FILE_CHARACTERISTICS_OFFSET, IMAGE_FILE_EXECUTABLE_IMAGE};
+use crate::pe::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ};
 use crate::pe::{PeModel, Rva};
 use crate::pe::{
     SECTION_CHARACTERISTICS_OFFSET, SECTION_COUNT_OFFSET, SECTION_RAW_SIZE_OFFSET,
@@ -22,6 +23,7 @@ pub(super) fn finalize_output(
     entry_point: Option<EntryPointRva>,
 ) -> AppResult<Finalized> {
     let unusable_observed_entry = apply_entry_point(output, model, entry_point)?;
+    mark_entry_section_code(output, model)?;
     write_derived_header_fields(output, model)?;
 
     let executable_flag_added = ensure_executable_image_flag(output, model)?;
@@ -175,7 +177,7 @@ fn apply_entry_point(
     Ok(None)
 }
 
-fn write_derived_header_fields(output: &mut [u8], model: &PeModel) -> AppResult<()> {
+fn section_headers(output: &[u8], model: &PeModel) -> AppResult<Vec<usize>> {
     let section_count = usize::from(read_u16(
         output,
         model.nt_offset.saturating_add(SECTION_COUNT_OFFSET),
@@ -191,12 +193,43 @@ fn write_derived_header_fields(output: &mut [u8], model: &PeModel) -> AppResult<
         .first()
         .map(|section| section.header_offset)
         .ok_or_else(|| AppError::new("rebuilt PE has no section table"))?;
-    let mut sizes = DerivedSizes::default();
 
-    for index in 0..section_count {
-        let offset = first_section
-            .checked_add(index.saturating_mul(SECTION_HEADER_SIZE))
-            .ok_or_else(|| AppError::new("rebuilt section header offset overflowed"))?;
+    (0..section_count)
+        .map(|index| {
+            first_section
+                .checked_add(index.saturating_mul(SECTION_HEADER_SIZE))
+                .ok_or_else(|| AppError::new("rebuilt section header offset overflowed"))
+        })
+        .collect()
+}
+
+// packers leave their own flags, the entry's section ran code
+fn mark_entry_section_code(output: &mut [u8], model: &PeModel) -> AppResult<()> {
+    let entry = read_u32(output, model.entry_point_offset)?;
+    if entry == 0 {
+        return Ok(());
+    }
+
+    for offset in section_headers(output, model)? {
+        let start = read_u32(output, offset.saturating_add(SECTION_RVA_OFFSET))?;
+        let virtual_size = read_u32(output, offset.saturating_add(SECTION_VIRTUAL_SIZE_OFFSET))?;
+        let raw_size = read_u32(output, offset.saturating_add(SECTION_RAW_SIZE_OFFSET))?;
+        if !(start..start.saturating_add(virtual_size.max(raw_size))).contains(&entry) {
+            continue;
+        }
+
+        let field = offset.saturating_add(SECTION_CHARACTERISTICS_OFFSET);
+        let characteristics = read_u32(output, field)?;
+        let code = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+        return write_u32(output, field, characteristics | code);
+    }
+
+    Ok(())
+}
+
+fn write_derived_header_fields(output: &mut [u8], model: &PeModel) -> AppResult<()> {
+    let mut sizes = DerivedSizes::default();
+    for offset in section_headers(output, model)? {
         sizes.add_section(output, offset, model.file_alignment)?;
     }
 

@@ -47,7 +47,6 @@ use crate::unpack::{PackerFindings, PackerImports, PackerReport, Part, State};
 use crate::{AppError, AppResult};
 
 const HANDED_OVER: &str = "packer_handover";
-const ENTERED_BY_WINDOWS: &str = "loader_entered";
 
 pub(super) fn output_too_large(what: &str, size: usize) -> AppError {
     AppError::new(format!(
@@ -122,8 +121,14 @@ pub(crate) fn rebuild(
         regions: captured.regions,
         page_flags: captured.page_flags,
     };
-    let Resolution { source, fallback } =
-        resolve_source_bytes(captured.memory, evidence, captured.base, disk, process)?;
+    let Resolution { source, fallback } = resolve_source_bytes(
+        captured.memory,
+        evidence,
+        captured.base,
+        disk,
+        process,
+        entry_point,
+    )?;
     let build = |source| rebuild_source(source, captured, process.exports, entry_point);
 
     build(source).or_else(|error| {
@@ -146,46 +151,40 @@ fn choose_entry_point(
     entry_point: Option<EntryPointRva>,
     image: &PeImage<'_>,
     callbacks: &[usize],
-    packer: Option<&mut PackerFindings>,
+    mut packer: Option<&mut PackerFindings>,
 ) -> Option<EntryPointRva> {
     let packer_entry = packer
         .as_ref()
         .and_then(|packer| packer.report.entry_state());
-    let entry_ran_in_packer = packer
-        .as_ref()
-        .is_some_and(|packer| packer.report.mentions(Part::EntryCode));
-    let entry_point = entry_point
-        .filter(|entry| match packer_entry {
-            Some(state) if state == State::Restored || entry_ran_in_packer => !entry.is_observed(),
-            Some(_) => !entry.is_handed_over(),
-            None => true,
-        })
-        .filter(|entry| {
-            !entry.is_handed_over() || !callbacks.contains(&(entry.get() as usize)) // the packer ran a callback first
-        });
-    let (Some(entry), Some(findings)) = (entry_point, packer) else {
-        return entry_point;
-    };
 
-    if entry.is_handed_over() {
-        findings.report.inferred(Part::EntryPoint, HANDED_OVER);
-    }
-
-    if entry.is_observed()
-        && packer_entry == Some(State::Inferred)
-        && let Ok(inferred) = read_u32(image.bytes(), image.model().entry_point_offset)
-        && inferred != entry.get()
+    // packers jump to their parked code with the first stack too
+    let stored = read_u32(image.bytes(), image.model().entry_point_offset).ok();
+    let stop_elsewhere = entry_point
+        .filter(|entry| entry.is_observed())
+        .zip(packer_entry.zip(stored))
+        .filter(|(entry, (_, stored))| entry.get() != *stored);
+    if let (Some((entry, (state, stored))), Some(findings)) =
+        (stop_elsewhere, packer.as_deref_mut())
     {
-        findings.report.withdraw(Part::EntryPoint);
-        findings
-            .report
-            .restored_with(Part::EntryPoint, ENTERED_BY_WINDOWS);
+        let key = match state {
+            State::Restored => "entry_stored",
+            _ => "entry_inferred",
+        };
         findings
             .report
             .fact("entry_observed", format!("{:#x}", entry.get()));
-        findings
-            .report
-            .fact("entry_inferred", format!("{inferred:#x}"));
+        findings.report.fact(key, format!("{stored:#x}"));
+    }
+
+    let entry_point = entry_point
+        .filter(|entry| packer_entry.is_none() || !entry.is_observed()) // -e still wins
+        .filter(|entry| {
+            !entry.is_handed_over() || !callbacks.contains(&(entry.get() as usize)) // the packer ran a callback first
+        });
+    if let (Some(entry), Some(findings)) = (entry_point, packer)
+        && entry.is_handed_over()
+    {
+        findings.report.inferred(Part::EntryPoint, HANDED_OVER);
     }
 
     entry_point

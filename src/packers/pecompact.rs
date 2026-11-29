@@ -165,7 +165,8 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         .bytes()
         .get(header.checked_add(SIGNATURE_OFFSET)?..)?
         .starts_with(SIGNATURE);
-    (tagged || find_handler(image.bytes(), model).is_some()).then_some(())?; // tag optional
+    let handler = find_handler(image.bytes(), model).is_some();
+    (tagged || handler).then_some(())?; // tag optional
 
     let build = match tagged {
         true => read_u32(image.bytes(), header + BUILD_OFFSET).unwrap_or(0),
@@ -185,7 +186,16 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     };
 
     match restore(image, origin, &packed, version.clone()) {
-        Ok(unpacked) => Some(unpacked),
+        Ok(mut unpacked) => {
+            let report = &mut unpacked.findings.report;
+            if tagged {
+                report.recognised_by("header_tag");
+            }
+            if handler {
+                report.recognised_by("stub");
+            }
+            Some(unpacked)
+        }
         Err(refusal) => Some(Unpacked::refused(NAME, version, refusal)),
     }
 }
@@ -206,7 +216,7 @@ fn restore(
         return Err(Refusal("loader_entry_outside"));
     }
 
-    let unpacked = stub_finished(image, packed, original.is_some())?;
+    let unpacked = entry_stub_restored(image, packed, original.is_some())?;
 
     let first = need(model.sections.first(), "no_sections")?;
     let image_start = first.virtual_address().as_usize();
@@ -305,7 +315,7 @@ fn restore(
     Unpacked::restored(restored, report, imports)
 }
 
-fn stub_finished(image: &PeImage<'_>, packed: &PackedImage, decoded: bool) -> Step<bool> {
+fn entry_stub_restored(image: &PeImage<'_>, packed: &PackedImage, decoded: bool) -> Step<bool> {
     let stub = need(packed.host_field(HOST_STUB), "no_loader_stub")?;
     let stub_code = stub + STUB_REBASED..stub + STUB_CODE;
 
@@ -780,8 +790,6 @@ impl Codec {
             Some(Self::Copy)
         } else if has(SWAP_BYTES) {
             Some(Self::Invert)
-        } else if stream.starts_with(jcalg1::MAGIC) {
-            Some(Self::Jcalg1)
         } else if has(LZMA_PROBABILITY_INIT) {
             Some(Self::Lzma)
         } else if has(FFCE_FAR_MATCH) {
@@ -790,6 +798,8 @@ impl Codec {
             Some(Self::Aplib {
                 word_tags: !has(BYTE_TAG_REFILL),
             })
+        } else if stream.starts_with(jcalg1::MAGIC) {
+            Some(Self::Jcalg1) // the stub's decoder code outranks two stream bytes
         } else {
             None
         }
@@ -826,14 +836,14 @@ impl Codec {
 }
 
 fn decode_stream(decoder: &[u8], stream: &[u8], size: usize) -> Option<Vec<u8>> {
-    match Codec::identify(decoder, stream) {
-        Some(codec) => codec.decode(stream, size),
-        None => unique(
+    let identified = Codec::identify(decoder, stream).and_then(|codec| codec.decode(stream, size));
+    identified.or_else(|| {
+        unique(
             COMPRESSORS
                 .iter()
                 .filter_map(|codec| codec.decode(stream, size)),
-        ),
-    }
+        )
+    })
 }
 
 fn find_handler(bytes: &[u8], model: &PeModel) -> Option<usize> {

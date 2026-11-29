@@ -22,7 +22,7 @@ pub(super) fn push_region_embedded(regions: &[RawRegion], report: &mut BuiltDump
 pub(super) fn push_raw_regions(regions: Vec<RawRegion>, report: &mut BuiltDump<'_>) {
     for region in regions {
         let stem = format!("region.{:016X}.{:X}", region.base, region.bytes.len());
-        let notes = region_notes(&region, region.bytes.len());
+        let notes = region_notes(&region);
         let saved = report.save(OutputFile {
             preferred_name: format!("{stem}.raw"),
             bytes: region.bytes,
@@ -40,7 +40,8 @@ pub(super) fn push_raw_regions(regions: Vec<RawRegion>, report: &mut BuiltDump<'
     }
 }
 
-pub(super) fn region_notes(region: &RawRegion, written: usize) -> String {
+pub(super) fn region_notes(region: &RawRegion) -> String {
+    let written = region.bytes.len();
     format!(
         "load address        0x{:016X}\n\
          allocation base     0x{:016X}\n\

@@ -83,7 +83,7 @@ fn measure_pages(process: HANDLE, base: usize, size: usize) -> PageCoverage {
         }
 
         for (slot, entry) in entries.iter().take(count).enumerate() {
-            // union integer view, any bits valid
+            // SAFETY: union integer view, any bits valid
             let flags = unsafe { entry.VirtualAttributes.Flags };
 
             if flags & WORKING_SET_VALID == 0 {

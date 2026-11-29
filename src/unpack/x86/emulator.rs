@@ -227,7 +227,7 @@ impl Gpr {
     }
 }
 
-pub(crate) fn resolve(
+pub(crate) fn run_import_stub(
     image: &[u8],
     image_base: u64,
     bits: u32,
@@ -236,8 +236,7 @@ pub(crate) fn resolve(
     seed: u64,
     outside: Option<&ProcessMemory<'_>>, // memory the packer allocated, as captured
 ) -> Result<Resolved, Failure> {
-    let mut cpu = Cpu::new(image, image_base, bits).ok_or(Failure::Unmodelled)?;
-    cpu.outside = outside;
+    let mut cpu = Cpu::new(image, image_base, bits, outside).ok_or(Failure::Unmodelled)?;
     cpu.run(start, call_site, seed)
 }
 
@@ -257,7 +256,7 @@ pub(crate) fn stub_exit(
     outside: Option<&ProcessMemory<'_>>,
 ) -> StubExit {
     let run = |seed| {
-        let resolved = resolve(image, image_base, bits, start, site, seed, outside).ok()?;
+        let resolved = run_import_stub(image, image_base, bits, start, site, seed, outside).ok()?;
         Some((resolved.flow, resolved.end))
     };
     let Some(exit) = agreed(SEEDS.into_iter().map(run)) else {
@@ -446,8 +445,24 @@ enum Stop {
 }
 
 impl<'a> Cpu<'a> {
-    pub(super) fn new(image: &'a [u8], image_base: u64, bits: u32) -> Option<Self> {
-        Self::with_stack(image, image_base, bits, STUB_STACK_SIZE)
+    // the stack must not shadow captured process memory
+    pub(super) fn new(
+        image: &'a [u8],
+        image_base: u64,
+        bits: u32,
+        outside: Option<&'a ProcessMemory<'a>>,
+    ) -> Option<Self> {
+        let taken = |range: &Range<u64>| {
+            overlaps(range, image_base, image.len() as u64)
+                || outside.is_some_and(|memory| {
+                    memory.overlaps(&(range.start as usize..range.end as usize))
+                })
+        };
+        let stack = clear_base(stack_base(bits), STUB_STACK_SIZE, 0, bits, taken)?;
+
+        let mut cpu = Self::on_stack(image, image_base, bits, stack, STUB_STACK_SIZE);
+        cpu.outside = outside;
+        Some(cpu)
     }
 
     pub(super) fn with_stack(
@@ -534,7 +549,12 @@ impl<'a> Cpu<'a> {
     }
 
     fn covers(&self, range: &Range<u64>) -> bool {
-        overlaps(range, self.image_base, self.image.len() as u64)
+        let captured = self
+            .outside
+            .is_some_and(|memory| memory.overlaps(&(range.start as usize..range.end as usize)));
+
+        captured
+            || overlaps(range, self.image_base, self.image.len() as u64)
             || overlaps(range, self.stack_base, self.stack.len() as u64)
             || self
                 .extra
@@ -726,10 +746,13 @@ impl<'a> Cpu<'a> {
             }
 
             let insn = self.fetch().ok_or(Failure::Coincidence)?;
-            self.step(&insn).ok_or(match step_budget::ran_dry() {
-                true => Failure::Budget,
-                false => Failure::Unmodelled,
-            })?;
+            let out_of_steps = |cpu: &Self| step_budget::ran_dry() || cpu.string_fuel == 0;
+            if self.step(&insn).is_none() {
+                return Err(match out_of_steps(self) {
+                    true => Failure::Budget,
+                    false => Failure::Unmodelled,
+                });
+            }
         }
         Err(Failure::Budget)
     }
@@ -842,6 +865,9 @@ impl<'a> Cpu<'a> {
         if size > LARGEST_INTEGER {
             return None;
         }
+        if let Some(value) = self.whole_read(addr, size) {
+            return Some(value);
+        }
 
         let mut value = 0u64;
         for i in 0..size as u64 {
@@ -854,11 +880,45 @@ impl<'a> Cpu<'a> {
         if size > LARGEST_INTEGER {
             return None;
         }
+        if let Some(slot) = self.stack_slice(addr, size) {
+            self.stack[slot].copy_from_slice(&value.to_le_bytes()[..size]);
+            return Some(());
+        }
 
         for i in 0..size as u64 {
             self.write_byte(addr.checked_add(i)?, (value >> (i * 8)) as u8)?;
         }
         Some(())
+    }
+
+    fn whole_read(&self, addr: u64, size: usize) -> Option<u64> {
+        let end = addr.checked_add(size as u64)?;
+        let written = self
+            .overlay
+            .as_ref()
+            .is_some_and(|overlay| !overlay.is_empty() && overlay.any_in(addr..end));
+        if written || size == 0 {
+            return None;
+        }
+
+        let bytes = match self.in_image(addr) && self.in_image(end - 1) {
+            true => {
+                let at = (addr - self.image_base) as usize;
+                self.image.get(at..at + size)?
+            }
+            false => &self.stack[self.stack_slice(addr, size)?],
+        };
+        let mut value = [0u8; LARGEST_INTEGER];
+        value[..size].copy_from_slice(bytes);
+        Some(u64::from_le_bytes(value))
+    }
+
+    fn stack_slice(&self, addr: u64, size: usize) -> Option<Range<usize>> {
+        if self.in_image(addr) {
+            return None;
+        }
+        let at = usize::try_from(addr.checked_sub(self.stack_base)?).ok()?;
+        (at.checked_add(size)? <= self.stack.len()).then_some(at..at + size)
     }
 
     pub(super) fn read_byte(&self, addr: u64) -> Option<u8> {

@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{
     DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT,
-    EXCEPTION_SINGLE_STEP, HANDLE, NTSTATUS, STATUS_WX86_SINGLE_STEP,
+    EXCEPTION_SINGLE_STEP, HANDLE, NTSTATUS, STATUS_STACK_BUFFER_OVERRUN, STATUS_WX86_SINGLE_STEP,
 };
 use windows::Win32::System::Diagnostics::Debug::{
     CREATE_PROCESS_DEBUG_EVENT, DEBUG_EVENT, EXCEPTION_DEBUG_EVENT, EXCEPTION_DEBUG_INFO,
@@ -12,6 +12,7 @@ use windows::Win32::System::Diagnostics::Debug::{
 
 use super::execute_trap::HoleWrite;
 use super::spawn::ChildProcess;
+use super::splash_screen::Splash;
 use super::stop_point::{Detour, Hit, Image};
 use super::stop_point::{Reached, Stop};
 use super::syscall_hooks::Hook;
@@ -42,7 +43,8 @@ pub(super) struct Debuggee<'a> {
     calls: HashMap<u32, [u64; 4]>,
     detour: Option<Detour>,
     entry_stub_opened: bool,
-    crash: Option<NTSTATUS>,
+    crash: Option<(NTSTATUS, usize)>, // the code, its first parameter
+    splash: Splash,
 }
 
 impl<'a> Debuggee<'a> {
@@ -62,6 +64,7 @@ impl<'a> Debuggee<'a> {
             detour: None,
             entry_stub_opened: false,
             crash: None,
+            splash: Splash::new(child.pid),
         }
     }
 
@@ -78,6 +81,7 @@ impl<'a> Debuggee<'a> {
                 stop,
                 span: image.span,
                 basis: image.basis,
+                splash_clicked: self.splash.clicked,
             });
         }
 
@@ -99,46 +103,41 @@ impl<'a> Debuggee<'a> {
     }
 
     fn handle(&mut self, event: &DEBUG_EVENT) -> AppResult<Step> {
-        let own = event.dwProcessId == self.child.pid;
-        self.threads.track(event, own);
+        self.threads.track(event);
 
         match event.dwDebugEventCode {
             CREATE_PROCESS_DEBUG_EVENT => {
-                let info = unsafe { event.u.CreateProcessInfo };
+                let info = unsafe { event.u.CreateProcessInfo }; // SAFETY: the event code picked this union member
                 close(info.hFile);
 
-                if own {
-                    if self.library.is_none() {
-                        let image = prepare(self.process(), info.lpBaseOfImage as usize, false)?;
-                        self.image = Some(image); // a dll is trapped at LOAD_DLL
-                    }
-
-                    let teb = info.lpThreadLocalBase as usize;
-                    hide_debugger::clear_debugged_flag(self.process(), teb, self.kind)?;
+                if self.library.is_none() {
+                    let image = prepare(self.process(), info.lpBaseOfImage as usize, false)?;
+                    self.image = Some(image); // a dll is trapped at LOAD_DLL
                 }
+
+                let teb = info.lpThreadLocalBase as usize;
+                hide_debugger::clear_debugged_flag(self.process(), teb, self.kind)?;
+                hide_debugger::drop_compatibility_shims(self.process(), teb, self.kind)?;
             }
             LOAD_DLL_DEBUG_EVENT => {
-                let info = unsafe { event.u.LoadDll };
+                let info = unsafe { event.u.LoadDll }; // SAFETY: the event code picked this union member
                 let base = info.lpBaseOfDll as usize;
-                let library = own && self.image.is_none() && self.is_hosted_dll(info.hFile, base);
+                let library = self.image.is_none() && self.is_hosted_dll(info.hFile, base);
                 close(info.hFile);
 
-                if own
-                    && self.hooks.is_none()
-                    && system_files::is_native_ntdll(self.process(), base)
-                {
+                if self.hooks.is_none() && system_files::is_native_ntdll(self.process(), base) {
                     self.hook_system_calls(base)?;
                 }
                 if library {
                     self.image = Some(prepare(self.process(), base, true)?);
                 }
             }
-            EXIT_PROCESS_DEBUG_EVENT if own => {
-                let code = unsafe { event.u.ExitProcess }.dwExitCode;
+            EXIT_PROCESS_DEBUG_EVENT => {
+                let code = unsafe { event.u.ExitProcess }.dwExitCode; // SAFETY: the event code picked this union member
                 return Err(self.ended(code));
             }
-            EXCEPTION_DEBUG_EVENT if own => {
-                let info = unsafe { event.u.Exception };
+            EXCEPTION_DEBUG_EVENT => {
+                let info = unsafe { event.u.Exception }; // SAFETY: the event code picked this union member
                 return self.exception(event.dwThreadId, &info);
             }
             _ => {}
@@ -149,7 +148,7 @@ impl<'a> Debuggee<'a> {
 
     fn is_hosted_dll(&self, file: HANDLE, base: usize) -> bool {
         self.library
-            .is_some_and(|library| library.is(file, self.process(), base))
+            .is_some_and(|library| library.is_mapped_at(file, self.process(), base))
     }
 
     fn hook_system_calls(&mut self, base: usize) -> AppResult<()> {
@@ -164,7 +163,7 @@ impl<'a> Debuggee<'a> {
         let address = record.ExceptionAddress as usize;
 
         if info.dwFirstChance == 0 {
-            self.crash = Some(code);
+            self.crash = Some((code, record.ExceptionInformation[0]));
             return Ok(Step::Continue(DBG_EXCEPTION_NOT_HANDLED));
         }
 
@@ -270,6 +269,7 @@ impl<'a> Debuggee<'a> {
             return Ok(Some(Step::Done(Stop {
                 rva: (detour.entry - image.span.start) as u32,
                 reached: Reached::EntryPoint,
+                callback_shaped: false,
             })));
         }
 
@@ -286,7 +286,8 @@ impl<'a> Debuggee<'a> {
 
         if !image.trap.covers(target) {
             let packer = image.kind == PeKind::Pe32 || image.span.contains(&target); // pre-dep stubs on non-exec pages
-            let opened = packer && remote_memory::allow_execute_from(process, target).is_some();
+            let limit = image.trap.next_trapped(target);
+            let opened = packer && remote_memory::allow_execute(process, target, limit);
             return Ok(opened.then_some(Step::Continue(DBG_CONTINUE)));
         }
 
@@ -319,10 +320,16 @@ impl<'a> Debuggee<'a> {
 
     fn ended(&self, exit_code: u32) -> AppError {
         match self.crash {
-            Some(code) => AppError::new(format!(
-                "the packer's code crashed with exception 0x{:08X} before the program's own code ran",
-                code.0
-            )),
+            Some((code, first)) => {
+                let fast_fail = match code == STATUS_STACK_BUFFER_OVERRUN {
+                    true => format!(" (fast fail 0x{first:X})"),
+                    false => String::new(),
+                };
+                AppError::new(format!(
+                    "the packer's code crashed with exception 0x{:08X}{fast_fail} before the program's own code ran",
+                    code.0
+                ))
+            }
             None => super::exited(exit_code, BEFORE_PROGRAM),
         }
     }
@@ -342,6 +349,7 @@ impl Policy for Debuggee<'_> {
 
     fn on_quiet(&mut self) {
         self.arm();
+        self.splash.poke();
     }
 }
 

@@ -57,6 +57,7 @@ pub(crate) enum Argument {
     Varies,
 }
 
+#[derive(Clone)]
 pub(crate) struct WrappedCall {
     pub(crate) api: u64,
     pub(crate) arguments: Vec<Argument>,
@@ -107,9 +108,8 @@ impl StubRunner<'_> {
     }
 
     pub(crate) fn wrapped_call(&self, start: u64, back: u64) -> Option<WrappedCall> {
-        let mut runs = self
-            .each_seed(|cpu, seed| cpu.wrapped_call(start, back, seed))
-            .into_iter();
+        let run = |cpu: &mut Cpu<'_>, seed| cpu.wrapped_call(start, back, seed);
+        let mut runs = self.each_seed(&run);
         let mut wrapped = runs.next()??;
         for run in runs {
             let run = run?;
@@ -126,10 +126,14 @@ impl StubRunner<'_> {
     }
 
     fn agreed<T: PartialEq>(&self, run: impl Fn(&mut Cpu<'_>, u64) -> Option<T>) -> Option<T> {
-        agreed(self.each_seed(run).into_iter())
+        agreed(self.each_seed(&run))
     }
 
-    fn each_seed<T>(&self, run: impl Fn(&mut Cpu<'_>, u64) -> Option<T>) -> Vec<Option<T>> {
+    // lazy, a failing seed skips the rest
+    fn each_seed<'s, T: 's>(
+        &'s self,
+        run: &'s dyn Fn(&mut Cpu<'_>, u64) -> Option<T>,
+    ) -> impl Iterator<Item = Option<T>> + 's {
         let taken = |range: &Range<u64>| {
             overlaps(range, self.base, self.image.len() as u64)
                 || self
@@ -137,16 +141,14 @@ impl StubRunner<'_> {
                     .overlaps(&(range.start as usize..range.end as usize))
         };
 
-        let Some((stack, teb)) = exec_bases(self.bits, taken) else {
-            return Vec::new();
-        };
-        let seeded = |seed| {
-            let mut cpu = Cpu::new_exec_at(self.image, self.base, self.bits, stack, teb);
-            cpu.outside = Some(self.memory);
-            run(&mut cpu, seed)
-        };
-
-        SEEDS.into_iter().map(seeded).collect()
+        let bases = exec_bases(self.bits, taken);
+        bases.into_iter().flat_map(move |(stack, teb)| {
+            SEEDS.into_iter().map(move |seed| {
+                let mut cpu = Cpu::new_exec_at(self.image, self.base, self.bits, stack, teb);
+                cpu.outside = Some(self.memory);
+                run(&mut cpu, seed)
+            })
+        })
     }
 }
 

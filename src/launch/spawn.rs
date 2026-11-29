@@ -21,11 +21,13 @@ use windows::Win32::System::Threading::{
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::pe::PeKind;
-use crate::process::{OwnedHandle, system_folder, threads};
+use crate::process::{OwnedHandle, os_build, system_folder, threads};
 use crate::windows_error;
 use crate::{AppError, AppResult};
 
 const MITIGATION_DEP_ENABLE: u64 = 0x01; // x86 without dep runs non-exec pages
+const CET_SHADOW_STACKS_ALWAYS_OFF: u64 = 2 << 28; // cet refuses a resume into a code copy
+const FIRST_BUILD_WITH_POLICY2: u16 = 19041;
 const NO_DEBUG_HEAP_VARIABLE: &str = "_NO_DEBUG_HEAP";
 const MAX_FREEZE_PASSES: usize = 64;
 pub(super) const SUSPEND_FAILED: u32 = u32::MAX;
@@ -100,8 +102,15 @@ pub(super) fn start(path: &Path, library: Option<PeKind>) -> AppResult<ChildProc
 
     unsafe { DebugSetProcessKillOnExit(true) }
         .map_err(|error| windows_error("DebugSetProcessKillOnExit", error))?;
-    unsafe { ResumeThread(thread.raw()) };
+    resume(&thread)?;
     Ok(child)
+}
+
+pub(super) fn resume(thread: &OwnedHandle) -> AppResult<()> {
+    match unsafe { ResumeThread(thread.raw()) } {
+        SUSPEND_FAILED => Err(AppError::new("could not resume the started program")),
+        _ => Ok(()),
+    }
 }
 
 fn host(kind: PeKind) -> AppResult<PathBuf> {
@@ -140,12 +149,16 @@ fn create_process(
         .map_or(PCWSTR::null(), |folder| PCWSTR(folder.as_ptr()));
 
     let mut attributes = ProcThreadAttributes::new(2)?;
-    let policy = MITIGATION_DEP_ENABLE;
+    let policy = [MITIGATION_DEP_ENABLE, CET_SHADOW_STACKS_ALWAYS_OFF];
+    let words = match os_build().is_some_and(|build| build >= FIRST_BUILD_WITH_POLICY2) {
+        true => 2,
+        false => 1,
+    };
     let jobs = [job.raw()];
     attributes.set(
         PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-        (&raw const policy).cast(),
-        size_of::<u64>(),
+        policy.as_ptr().cast(),
+        words * size_of::<u64>(),
     )?;
     attributes.set(
         PROC_THREAD_ATTRIBUTE_JOB_LIST,
@@ -165,7 +178,7 @@ fn create_process(
             None,
             None,
             false,
-            DEBUG_ONLY_THIS_PROCESS | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+            DEBUG_ONLY_THIS_PROCESS | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, // every debug event is the child's
             None,
             folder,
             &startup.StartupInfo,

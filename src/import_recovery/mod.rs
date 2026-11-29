@@ -103,12 +103,6 @@ pub(crate) struct ImportPlan {
     pub(crate) keep_iat_directory: bool,
     pub(crate) existing: Vec<u8>,
     pub(crate) rejected_descriptors: usize,
-    pub(crate) unresolved_table_slots: usize, // these six fold into counts.lost_import_slots
-    pub(crate) refused_scanned_slots: usize,
-    pub(crate) refused_variable_slots: usize,
-    pub(crate) lone_slots_dropped: usize,
-    pub(crate) undetermined_module_slots: usize,
-    pub(crate) own_module_slots: usize,
     name_hints: NameHints,
     startup_hints: NameHints,
     own: Option<String>,
@@ -261,7 +255,7 @@ pub(crate) fn build_iat_plan(
         .iter()
         .filter(|slot| !referenced.contains_key(slot) && !recovered.contains(slot))
         .count();
-    plan.refused_variable_slots = plan.refused_variable_slots.saturating_add(refused);
+    plan.counts.lost_import_slots = plan.counts.lost_import_slots.saturating_add(refused);
 
     finish_plan(&mut plan, kind.pointer_width());
     plan
@@ -355,18 +349,6 @@ fn finish_plan(plan: &mut ImportPlan, width: usize) {
     plan.counts.ambiguous_imports = plan.ambiguous_slots.len();
     plan.counts.unresolved_delay = plan.unbound_delay_slots.len();
 
-    let left_out = [
-        plan.unresolved_table_slots,
-        plan.refused_scanned_slots,
-        plan.refused_variable_slots,
-        plan.lone_slots_dropped,
-        plan.undetermined_module_slots,
-        plan.own_module_slots,
-    ];
-    plan.counts.lost_import_slots = left_out
-        .into_iter()
-        .fold(plan.counts.lost_import_slots, usize::saturating_add);
-
     join_touching_groups(&mut plan.groups, width);
 }
 
@@ -439,7 +421,7 @@ fn pointed_at_variable_slots(
         };
 
         // gcc's .refptr is read-only; an indirect store cannot be seen
-        let constant = pointer.characteristics() & IMAGE_SCN_MEM_WRITE == 0;
+        let constant = !pointer.is_writable();
         match constant && !plan.stores_unseen && !plan.stores_to(slot) {
             true => evidence.accepted.insert(slot),
             false => evidence.refused.insert(slot),

@@ -28,6 +28,7 @@ pub(crate) enum Reached {
 pub(crate) struct Stop {
     pub(crate) rva: u32,
     pub(crate) reached: Reached,
+    pub(crate) callback_shaped: bool, // (module, reason) on entry: a hidden tls callback
 }
 
 pub(super) struct Image {
@@ -57,8 +58,9 @@ pub(super) enum Hit {
 pub(super) fn classify(process: HANDLE, image: &Image, frame: &StopFrame) -> Option<Hit> {
     let width = image.kind.pointer_width();
     let caller = read_pointer(process, frame.sp, image.kind)?;
+    let reason = entry_reason(process, image, frame)?;
 
-    if let Some(reason) = entry_reason(process, image, frame)? {
+    if let Some(reason) = reason {
         let listed = tls_callbacks(process, image).contains(&frame.pc);
         let callback = match image.library {
             true => listed, // dllmain has the same shape
@@ -82,15 +84,16 @@ pub(super) fn classify(process: HANDLE, image: &Image, frame: &StopFrame) -> Opt
             return Some(Hit::Program(Stop {
                 rva: rva(image, frame.pc)?,
                 reached: how_reached(process, image, frame),
+                callback_shaped: false, // dllmain has that shape
             }));
         }
     }
 
-    if image.trap.covers(caller) {
+    if image.trap.covers(caller) && image.trap.could_have_run(caller) {
         return Some(Hit::Late { caller });
-    }
+    } // else the vm pushed a return address into code it ran itself
 
-    let first = decode(process, image, frame.pc);
+    let first = decode_remote(process, image, frame.pc);
     if let Some(first) = first.filter(|first| first.flow_control() == FlowControl::Return) {
         return Some(Hit::Returns {
             caller,
@@ -113,6 +116,7 @@ pub(super) fn classify(process: HANDLE, image: &Image, frame: &StopFrame) -> Opt
     Some(Hit::Program(Stop {
         rva: rva(image, frame.pc)?,
         reached,
+        callback_shaped: reason.is_some(),
     }))
 }
 
@@ -201,7 +205,7 @@ fn tls_callbacks(process: HANDLE, image: &Image) -> Vec<usize> {
         .collect()
 }
 
-fn decode(process: HANDLE, image: &Image, pc: usize) -> Option<Instruction> {
+fn decode_remote(process: HANDLE, image: &Image, pc: usize) -> Option<Instruction> {
     let mut code = [0u8; MAX_INSTRUCTION];
     read(process, pc, &mut code).then_some(())?;
 

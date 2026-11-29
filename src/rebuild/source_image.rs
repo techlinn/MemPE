@@ -2,9 +2,9 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::ops::Range;
 
-use super::RegionProtection;
 use super::layout::sections_by_rva;
 use super::{DiskImage, IMAGE_SCN_CNT_CODE, PAGE_SIZE, SECTION_HEADER_SIZE, align_up};
+use super::{EntryPointRva, RegionProtection};
 use crate::packers::unpack;
 use crate::pe::DOS_LFANEW_OFFSET;
 use crate::pe::DOS_MAGIC;
@@ -62,6 +62,7 @@ pub(super) fn resolve_source_bytes<'a>(
     observed_base: usize,
     disk: DiskImage<'_>,
     process: Process<'_>,
+    entry_point: Option<EntryPointRva>,
 ) -> AppResult<Resolution<'a>> {
     let captured = capture(memory, observed_base, disk)?;
     let image = parse_memory_image(&captured.bytes)?;
@@ -75,6 +76,8 @@ pub(super) fn resolve_source_bytes<'a>(
         exports: process.exports,
         memory: process.memory,
         disk: OnceCell::new(),
+        hooked_exports: OnceCell::new(),
+        program_start: entry_point.and_then(EntryPointRva::program_start),
     };
 
     match unpack(&image, &origin) {

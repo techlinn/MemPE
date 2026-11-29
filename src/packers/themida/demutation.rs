@@ -168,8 +168,13 @@ fn found(
         };
         regions.trampolines.insert(site);
 
-        let body =
-            super::mutated_function::decode(runner.image, runner.base, runner.bits, entry, &tail);
+        let body = super::mutated_function::recover_blocks(
+            runner.image,
+            runner.base,
+            runner.bits,
+            entry,
+            &tail,
+        );
         let rewrite = body.and_then(|body| {
             let extent = extent(packed, &body, site, &starts, functions);
             rewrite(&probe, &body, site, extent, style, habits)

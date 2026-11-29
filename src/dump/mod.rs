@@ -23,6 +23,7 @@ use crate::process::TargetProcess;
 use crate::rebuild::EntryPointRva;
 use crate::rebuild::{self, DiskImage, RebuiltFile};
 use crate::unpack::PackerId;
+use crate::unpack::x86::branches::{JUMP_REL32, REL32_LEN, rel32_target};
 use crate::{AppError, AppResult};
 
 pub(crate) struct BuildFailure {
@@ -194,7 +195,7 @@ fn main_failure(target: &TargetProcess, reason: &str) -> BuildFailure {
     BuildFailure {
         name: target.name.clone(),
         base: target.main_module.as_ref().map_or(0, |module| module.base),
-        error: AppError::new(reason),
+        error: AppError::new(reason.to_owned()),
     }
 }
 
@@ -225,7 +226,24 @@ fn resource_lookups_hooked(images: &[CapturedImage]) -> bool {
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case(NTDLL))
         })
-        .any(|ntdll| crate::packers::resource_apis_hooked(&ntdll.bytes))
+        .any(|ntdll| resource_apis_hooked(&ntdll.bytes))
+}
+
+// vmp resource protection hooks ntdll
+fn resource_apis_hooked(bytes: &[u8]) -> bool {
+    const RESOURCE_APIS: [&str; 2] = ["LdrFindResource_U", "LdrAccessResource"];
+
+    let hooked = |function: usize| {
+        let jumps = bytes
+            .get(function..function.saturating_add(REL32_LEN))
+            .is_some_and(|code| code[0] == JUMP_REL32);
+        jumps && rel32_target(bytes, function).is_none_or(|target| target >= bytes.len()) // resource protection hooks ntdll
+    };
+
+    RESOURCE_APIS
+        .iter()
+        .filter_map(|api| crate::pe::export_rva(bytes, api))
+        .any(hooked)
 }
 
 fn prepare_images(images: &mut [CapturedImage]) {
@@ -246,7 +264,7 @@ fn empty_report<'a>(
     output: &'a mut OutputFolder,
 ) -> BuiltDump<'a> {
     let captured_bases = images.iter().map(|image| image.base).collect::<Vec<_>>();
-    let dll_failures = target
+    let not_captured = target
         .modules
         .iter()
         .filter(|module| {
@@ -254,6 +272,7 @@ fn empty_report<'a>(
                 && !captured_bases.contains(&module.base)
         })
         .count();
+    let dll_failures = not_captured.saturating_sub(counts.skipped.total()); // skipped ones have their own count
 
     BuiltDump {
         output,
@@ -300,10 +319,6 @@ fn record_failure(
         true => "hidden PE".to_owned(),
         false => image_name(target, image),
     };
-
-    if !image.is_main && !image.hidden {
-        report.dll_failures = report.dll_failures.saturating_add(1);
-    }
 
     report.failures.push(BuildFailure {
         name,

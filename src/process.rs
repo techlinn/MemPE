@@ -221,7 +221,7 @@ const PEB_IMAGE_BASE_32: usize = 0x08;
 const PEB_OS_VERSION_64: usize = 0x118;
 pub(crate) const OS_VERSION_SIZE: usize = 16; // major, minor, build, service pack, platform
 
-fn ask(process: HANDLE, class: u32, answer: &mut [usize]) -> Option<()> {
+fn query_process_information(process: HANDLE, class: u32, answer: &mut [usize]) -> Option<()> {
     let length = u32::try_from(size_of_val(answer)).ok()?;
     let status = unsafe {
         NtQueryInformationProcess(
@@ -235,13 +235,18 @@ fn ask(process: HANDLE, class: u32, answer: &mut [usize]) -> Option<()> {
     (status >= 0).then_some(())
 }
 
+pub(crate) fn os_build() -> Option<u16> {
+    let version = os_version()?;
+    Some(u16::from_le_bytes([version[8], version[9]]))
+}
+
 pub(crate) fn os_version() -> Option<[u8; OS_VERSION_SIZE]> {
     static OS_VERSION: OnceLock<Option<[u8; OS_VERSION_SIZE]>> = OnceLock::new();
 
     *OS_VERSION.get_or_init(|| {
         let process = unsafe { GetCurrentProcess() };
         let mut basic = [0usize; 6];
-        ask(process, BASIC_INFORMATION, &mut basic)?;
+        query_process_information(process, BASIC_INFORMATION, &mut basic)?;
 
         let mut fields = [0u8; OS_VERSION_SIZE];
         let at = basic[1].checked_add(PEB_OS_VERSION_64)?;
@@ -252,7 +257,8 @@ pub(crate) fn os_version() -> Option<[u8; OS_VERSION_SIZE]> {
 fn peb_image_base(pid: ProcessId) -> Option<usize> {
     let process =
         OwnedHandle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ).ok()?;
-    let ask = |class: u32, answer: &mut [usize]| ask(process.raw(), class, answer);
+    let ask =
+        |class: u32, answer: &mut [usize]| query_process_information(process.raw(), class, answer);
 
     let mut wow64 = [0usize; 1];
     ask(WOW64_INFORMATION, &mut wow64)?;

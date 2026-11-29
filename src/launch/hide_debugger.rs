@@ -12,6 +12,8 @@ const WOW64_TEB_PEB: usize = 0x30;
 const BEING_DEBUGGED: usize = 2;
 const PEB_GLOBAL_FLAGS: usize = 0xBC;
 const PEB32_GLOBAL_FLAGS: usize = 0x68;
+const PEB_SHIM_DATA: usize = 0x2D8;
+const PEB32_SHIM_DATA: usize = 0x1E8;
 const DEBUG_HEAP_FLAGS: u32 = 0x70; // set when started under a debugger
 const DEBUG_PORT: u64 = 0x07;
 const DEBUG_OBJECT_HANDLE: u64 = 0x1E;
@@ -116,7 +118,11 @@ pub(super) fn clear_debugged_flag(process: HANDLE, teb: usize, kind: PeKind) -> 
 }
 
 pub(super) fn clear_debug_heap_flags(process: HANDLE, teb: usize, kind: PeKind) -> AppResult<()> {
-    for (peb, global_flags) in pebs(process, teb, kind)? {
+    for (peb, peb_kind) in pebs(process, teb, kind)? {
+        let global_flags = match peb_kind {
+            PeKind::Pe32Plus => PEB_GLOBAL_FLAGS,
+            PeKind::Pe32 => PEB32_GLOBAL_FLAGS,
+        };
         let mut flags = [0u8; 4];
         if !read(process, peb + global_flags, &mut flags) {
             return Err(not_hidden());
@@ -131,14 +137,33 @@ pub(super) fn clear_debug_heap_flags(process: HANDLE, teb: usize, kind: PeKind) 
     Ok(())
 }
 
-fn pebs(process: HANDLE, teb: usize, kind: PeKind) -> AppResult<Vec<(usize, usize)>> {
+// shims move iat slots into apphelp's dlls
+pub(super) fn drop_compatibility_shims(process: HANDLE, teb: usize, kind: PeKind) -> AppResult<()> {
+    for (peb, peb_kind) in pebs(process, teb, kind)? {
+        let field = match peb_kind {
+            PeKind::Pe32Plus => PEB_SHIM_DATA,
+            PeKind::Pe32 => PEB32_SHIM_DATA,
+        };
+        let empty = vec![0u8; peb_kind.pointer_width()];
+
+        if !write(process, peb + field, &empty) {
+            return Err(AppError::new(
+                "could not keep windows compatibility shims out of the program",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn pebs(process: HANDLE, teb: usize, kind: PeKind) -> AppResult<Vec<(usize, PeKind)>> {
     let native = read_pointer(process, teb + TEB_PEB, PeKind::Pe32Plus).ok_or_else(not_hidden)?;
-    let mut pebs = vec![(native, PEB_GLOBAL_FLAGS)];
+    let mut pebs = vec![(native, PeKind::Pe32Plus)];
 
     if kind == PeKind::Pe32 {
         let wow64 = read_pointer(process, teb + WOW64_TEB + WOW64_TEB_PEB, PeKind::Pe32)
             .ok_or_else(not_hidden)?;
-        pebs.push((wow64, PEB32_GLOBAL_FLAGS));
+        pebs.push((wow64, PeKind::Pe32));
     }
 
     Ok(pebs)

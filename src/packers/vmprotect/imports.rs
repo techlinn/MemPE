@@ -14,7 +14,8 @@ use crate::pe::{IAT_DIRECTORY, PeKind, PeModel};
 use crate::unpack::tables::{SectionKind, append, next_section_rva};
 use crate::unpack::wrapped_imports::wrapped_import;
 use crate::unpack::x86::branches::{
-    CALL_REL32, JUMP_REL32, REL32_LEN, direct_branches, is_near_immediate, rel32_target,
+    CALL_REL32, JUMP_REL32, REL32_LEN, direct_branches, is_near_immediate, rel32_sites,
+    rel32_target,
 };
 use crate::unpack::x86::opcodes::{
     CALL_MODRM, GROUP_FF, INDIRECT_LEN, INT3, JUMP_MODRM, MODRM_DISP32, MOV_EAX_MOFFS32, MOV_LOAD,
@@ -47,6 +48,7 @@ pub(super) struct Rebuilt {
     pub(super) imports: PackerImports,
     pub(super) thunked: usize,
     pub(super) stranded: usize,
+    pub(super) unpatched: usize, // resolved, but no branch fits the site
 }
 
 #[derive(Clone)]
@@ -178,18 +180,35 @@ pub(super) fn site_exit(bytes: &[u8], origin: &Origin<'_>, bits: u32, at: usize)
     }
 }
 
-// resource protection wraps some imports in the vm
+type WrapperKey = (usize, usize, u64); // the bytes read, the wrapper
+
+thread_local! {
+    static WRAPPERS: RefCell<HashMap<WrapperKey, Option<WrappedCall>>> = RefCell::new(HashMap::new());
+}
+
+pub(super) fn forget_wrappers() {
+    WRAPPERS.with(|wrappers| wrappers.borrow_mut().clear());
+}
+
+// resource protection wraps some imports in the vm, one answer per wrapper
 fn wrapper_called(bytes: &[u8], origin: &Origin<'_>, bits: u32, at: usize) -> Option<WrappedCall> {
     (bytes.get(at) == Some(&CALL_REL32)).then_some(())?;
     let base = origin.base as u64;
+    let wrapper = base + rel32_target(bytes, at)? as u64;
+    let key = (bytes.as_ptr() as usize, bytes.len(), wrapper);
+    if let Some(known) = WRAPPERS.with(|wrappers| wrappers.borrow().get(&key).cloned()) {
+        return known;
+    }
+
     let runner = StubRunner {
         image: bytes,
         base,
         bits,
         memory: origin.memory,
     };
-    let wrapper = base + rel32_target(bytes, at)? as u64;
-    runner.wrapped_call(wrapper, base + (at + REL32_LEN) as u64)
+    let found = runner.wrapped_call(wrapper, base + (at + REL32_LEN) as u64);
+    WRAPPERS.with(|wrappers| wrappers.borrow_mut().insert(key, found.clone()));
+    found
 }
 
 fn agreed_exit(exits: impl Iterator<Item = StubExit>) -> StubExit {
@@ -219,7 +238,7 @@ fn unresolved_reason(failure: x86::Failure) -> Option<Why> {
     }
 }
 
-pub(super) fn resolve(
+pub(super) fn recover_imports(
     bytes: &[u8],
     layout: &Layout,
     code: &[Range<usize>],
@@ -314,12 +333,9 @@ pub(super) fn resolve(
     let decoded_sites = sites;
     let mut kept = drop_overlaps(decoded, &mut unresolved);
 
-    let missed = code
-        .iter()
-        .flat_map(|range| range.clone())
-        .filter(|at| matches!(bytes.get(*at), Some(&CALL_REL32 | &JUMP_REL32)))
-        .filter(|at| !read.contains(at))
-        .filter(|at| rel32_target(bytes, *at).is_some_and(into_stub));
+    let missed = rel32_sites(bytes, code, &[CALL_REL32, JUMP_REL32])
+        .filter(|(at, target)| !read.contains(at) && into_stub(*target))
+        .map(|(at, _)| at);
     let mut recovered = Vec::new();
     for at in missed {
         if sites >= MAX_STUB_SITES {
@@ -468,32 +484,32 @@ pub(super) fn rebuild(
     };
     let starts_with_branch =
         |site: &Import| matches!(restored.get(site.site), Some(&(CALL_REL32 | JUMP_REL32)));
-    let (thunked, direct): (Vec<&Import>, Vec<&Import>) = found
+    let (patchable, landing_kept): (Vec<&Import>, Vec<&Import>) = found
         .resolved
         .iter()
-        .filter(|site| !keeps_landing(site) || starts_with_branch(site))
+        .partition(|site| !keeps_landing(site) || starts_with_branch(site));
+    let (thunked, direct): (Vec<&Import>, Vec<&Import>) = patchable
+        .into_iter()
         .partition(|site| site.thunk || keeps_landing(site));
-    let image_len = restored.len();
-    let patches_for = |iat_rva: usize| -> Option<Vec<(Range<usize>, Vec<u8>)>> {
-        direct
-            .iter()
-            .map(|site| {
-                let slot_rva = iat_rva + table.slot_of.get(&site.target)? * width;
-                let end = site.site.checked_add(site.len)?;
-                let encoded = encode(
-                    site.flow,
-                    site.len,
-                    kind,
-                    slot_disp(kind, base, slot_rva, end)?,
-                );
-                (encoded.len() == site.len && end <= image_len).then_some((site.site..end, encoded))
-            })
-            .collect()
-    };
 
-    patches_for(next_section_rva(restored, model)?)?;
+    let image_len = restored.len();
     let iat_rva = append(restored, model, IAT_SECTION, SectionKind::Data, &slots)?;
-    for (range, encoded) in patches_for(iat_rva)? {
+    let patches: Vec<(Range<usize>, Vec<u8>)> = direct
+        .iter()
+        .filter_map(|site| {
+            let slot_rva = iat_rva + table.slot_of.get(&site.target)? * width;
+            let end = site.site.checked_add(site.len)?;
+            let encoded = encode(
+                site.flow,
+                site.len,
+                kind,
+                slot_disp(kind, base, slot_rva, end)?,
+            );
+            (encoded.len() == site.len && end <= image_len).then_some((site.site..end, encoded))
+        })
+        .collect();
+    let unpatched = landing_kept.len() + direct.len() - patches.len();
+    for (range, encoded) in patches {
         restored[range].copy_from_slice(&encoded); // append only grows the image
     }
 
@@ -514,6 +530,7 @@ pub(super) fn rebuild(
         },
         thunked: if placed { thunked.len() } else { 0 },
         stranded: if placed { 0 } else { thunked.len() },
+        unpatched,
     })
 }
 
@@ -745,7 +762,7 @@ fn place(
     let base = origin.base as u64;
     let address = |offset: usize| base + offset as u64;
     let resolve = |seed| {
-        x86::resolve(
+        x86::run_import_stub(
             bytes,
             base,
             bits,
@@ -812,7 +829,7 @@ fn wrapper_site(
         site: at,
         len: REL32_LEN + usize::from(!bare),
         flow: Flow::Call,
-        target: wrapped_import(origin.exports, origin.memory, bits, &wrapped)?,
+        target: wrapped_import(origin, bits, &wrapped)?,
         wrapper: true,
         thunk: bare,
     })

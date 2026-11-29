@@ -4,14 +4,12 @@ const STEPS_PER_UNPACK: u64 = 2_000_000_000;
 
 #[derive(Clone, Copy)]
 struct Meter {
-    left: u64,
     refused: bool,
     system_calls: usize,
     api_calls: usize,
 }
 
 const UNMETERED: Meter = Meter {
-    left: u64::MAX,
     refused: false,
     system_calls: 0,
     api_calls: 0,
@@ -19,6 +17,7 @@ const UNMETERED: Meter = Meter {
 
 thread_local! {
     static METER: Cell<Meter> = const { Cell::new(UNMETERED) };
+    static LEFT: Cell<u64> = const { Cell::new(u64::MAX) }; // burnt every step
 }
 
 pub(crate) struct Metered<T> {
@@ -28,29 +27,15 @@ pub(crate) struct Metered<T> {
     pub(crate) skipped_api_calls: usize,
 }
 
+// one budget per unpack, emulation outside it runs unmetered
 pub(crate) fn metered<T>(run: impl FnOnce() -> T) -> Metered<T> {
-    metered_within(STEPS_PER_UNPACK, run)
-}
-
-fn metered_within<T>(limit: u64, run: impl FnOnce() -> T) -> Metered<T> {
-    let outer = METER.get();
-    let granted = outer.left.min(limit);
-    METER.set(Meter {
-        left: granted,
-        ..UNMETERED
-    });
+    let outer_meter = METER.replace(UNMETERED);
+    let outer_left = LEFT.replace(STEPS_PER_UNPACK);
 
     let result = run();
-    let inner = METER.get();
 
-    let outer_was_the_limit = granted == outer.left;
-    METER.set(Meter {
-        left: outer.left - (granted - inner.left),
-        refused: outer.refused || (inner.refused && outer_was_the_limit),
-        system_calls: outer.system_calls + inner.system_calls,
-        api_calls: outer.api_calls + inner.api_calls,
-    });
-
+    let inner = METER.replace(outer_meter);
+    LEFT.set(outer_left);
     Metered {
         result,
         ran_dry: inner.refused,
@@ -60,13 +45,15 @@ fn metered_within<T>(limit: u64, run: impl FnOnce() -> T) -> Metered<T> {
 }
 
 pub(super) fn burn() -> Option<()> {
-    let mut meter = METER.get();
-    let rest = meter.left.checked_sub(1);
+    let Some(rest) = LEFT.get().checked_sub(1) else {
+        let mut meter = METER.get();
+        meter.refused = true;
+        METER.set(meter);
+        return None;
+    };
 
-    meter.left = rest.unwrap_or(0);
-    meter.refused |= rest.is_none();
-    METER.set(meter);
-    rest.map(|_| ())
+    LEFT.set(rest);
+    Some(())
 }
 
 pub(super) fn ran_dry() -> bool {

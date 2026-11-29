@@ -65,7 +65,7 @@ impl WipedTables<'_> {
         let mut config = restored.get(copy..copy.checked_add(length)?)?.to_vec();
         let place = self.wiped_load_config(restored, &config)?;
 
-        let guard_in_block = self.return_guard_check(restored, &mut config);
+        let guard_in_block = self.guard_check_left_in_block(restored, &mut config);
         let dropped_handlers = match self.model.kind {
             PeKind::Pe32 => self.keep_safe_handlers(restored, &mut config)?,
             PeKind::Pe32Plus => 0,
@@ -96,8 +96,8 @@ impl WipedTables<'_> {
                 .get(*at..at.saturating_add(config.len()))
                 .is_some_and(|hole| {
                     hole[kept.clone()] == *anchor
-                        && wiped(&hole[..kept.start])
-                        && wiped(&hole[kept.end..])
+                        && self.filler(&hole[..kept.start])
+                        && self.filler(&hole[kept.end..])
                 })
         };
         unique(
@@ -108,7 +108,27 @@ impl WipedTables<'_> {
         )
     }
 
-    fn return_guard_check(&self, restored: &[u8], config: &mut [u8]) -> bool {
+    // vmp parks aslr-moved pointers to its block here
+    fn filler(&self, bytes: &[u8]) -> bool {
+        let kind = self.model.kind;
+        let own = |word: &[u8]| {
+            read_pointer(word, 0, kind)
+                .ok()
+                .and_then(|address| address.checked_sub(self.base))
+                .is_some_and(|rva| self.layout.block.contains(&rva))
+        };
+
+        let rest: Vec<u8> = bytes
+            .chunks(kind.pointer_width())
+            .filter(|word| !own(word))
+            .flatten()
+            .copied()
+            .collect();
+        !rest.is_empty() && wiped(&rest)
+    }
+
+    // true when the guard check pointer could not be returned
+    fn guard_check_left_in_block(&self, restored: &[u8], config: &mut [u8]) -> bool {
         let kind = self.model.kind;
         let field = match kind {
             PeKind::Pe32 => GUARD_CHECK_PE32,

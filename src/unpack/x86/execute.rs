@@ -682,8 +682,11 @@ impl Cpu<'_> {
         let src = self.get(insn, 1)? & m;
         let count = self.get(insn, 2)? & width.count_mask();
 
-        if count == 0 || count > bits {
+        if count == 0 {
             return self.set(insn, 0, dst);
+        }
+        if count > bits {
+            return self.double_shift_past_word(insn, left, dst, src, count);
         }
 
         let r = if left {
@@ -698,6 +701,34 @@ impl Cpu<'_> {
             width.top_bit(dst) ^ width.second_top_bit(dst)
         } else {
             (src & 1 == 1) ^ width.top_bit(dst)
+        };
+        self.set_zero_sign_parity(r, width);
+        self.set(insn, 0, r)
+    }
+
+    // 16-bit counts 17-31: undefined, p6 and later shift dst:src:dst
+    fn double_shift_past_word(
+        &mut self,
+        insn: &Instruction,
+        left: bool,
+        dst: u64,
+        src: u64,
+        count: u64,
+    ) -> Option<()> {
+        let r = if left {
+            let joined = (dst << 16) | src;
+            self.flags.cf = (joined >> (32 - count)) & 1 == 1;
+            (((joined << count) | (dst << (count - 16))) >> 16) & 0xFFFF
+        } else {
+            let joined = (src << 16) | dst;
+            self.flags.cf = false;
+            ((joined >> count) | (dst << (32 - count))) & 0xFFFF
+        };
+
+        let width = self.width(insn, 0);
+        self.flags.of = match left {
+            true => self.flags.cf ^ width.top_bit(r),
+            false => width.top_bit(r) ^ width.second_top_bit(r),
         };
         self.set_zero_sign_parity(r, width);
         self.set(insn, 0, r)

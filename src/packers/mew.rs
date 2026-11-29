@@ -7,7 +7,7 @@ use super::Packer;
 use super::merged_sections::{
     ESI, ListedImports, Load, MAX_CANDIDATES, MAX_STREAMS, MODIFIED_STUB, MergedImage, TOO_MANY,
     Undecided, address, blank_program, consensus, consensus_decoding, mapped_file, outside,
-    place_stream, refused, register_load, restore, write_entry,
+    place_stream, refused, register_load, restore, stub_basis, write_entry,
 };
 use crate::pe::bytes::{read_u32, write_u32};
 use crate::pe::{
@@ -668,6 +668,7 @@ fn restore_encrypted(
 
     let mut restored = image.bytes().to_vec();
     let mut report = PackerReport::new(NAME, Some(version.to_owned()));
+    report.recognised_by(stub_basis(version));
     if pristine.is_none() && decrypted_in_memory.is_none() {
         report.failed_with(Part::Code, "decrypt_state_unknown");
     }

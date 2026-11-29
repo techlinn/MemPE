@@ -4,6 +4,7 @@ mod fsg;
 mod merged_sections;
 mod mew;
 mod mpress;
+mod oreans;
 mod pecompact;
 mod themida;
 mod upx;
@@ -11,12 +12,10 @@ mod vmprotect;
 
 use std::ops::Range;
 
-pub(crate) use vmprotect::resource_apis_hooked;
-
 use crate::AppResult;
 use crate::pe::bytes::read_u32;
 use crate::pe::parse::{map_disk_image, parse_disk_image, parse_memory_image};
-use crate::pe::{IMAGE_SCN_MEM_WRITE, PeImage, PeKind, PeModel, TLS_DIRECTORY};
+use crate::pe::{PeImage, PeKind, PeModel, TLS_DIRECTORY};
 use crate::unpack::x86::branches::rel32_target;
 use crate::unpack::x86::opcodes::{JUMP_REL8, JUMP_REL32};
 use crate::unpack::{Origin, Unpacked, x86};
@@ -198,7 +197,7 @@ fn program_code(
         .map(|section| SectionPart {
             range: section.range(),
             executable: section.is_executable(),
-            writable: section.characteristics() & IMAGE_SCN_MEM_WRITE != 0,
+            writable: section.is_writable(),
             on_disk: section.raw_size != 0,
         })
         .collect();

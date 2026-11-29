@@ -18,6 +18,7 @@ use super::code_cache::{CodeCache, Refusal};
 use super::debug_loop::{self, BEFORE_PROGRAM};
 use super::remote_memory;
 use super::spawn::ChildProcess;
+use super::splash_screen::Splash;
 use super::stop_point::{self, Hit, Image, Stop};
 use super::thread_context::{self, NATIVE_RIP, NATIVE_RSP, WOW64_EIP, WOW64_ESP};
 use crate::pe::{PAGE_SIZE, PeKind};
@@ -108,6 +109,7 @@ impl InjectedHandler {
         &self,
         child: &ChildProcess,
         image: &mut Image,
+        splash: &mut Splash,
         deadline: Instant,
     ) -> AppResult<Stop> {
         let process = child.process.raw();
@@ -122,6 +124,7 @@ impl InjectedHandler {
                 .filter(|(serial, _)| Some(*serial) != answered);
             let Some((serial, context)) = report else {
                 fail_if_exited(process)?;
+                splash.poke();
                 std::thread::yield_now();
                 continue;
             };
@@ -522,7 +525,8 @@ fn fail_if_exited(process: HANDLE) -> AppResult<()> {
     }
 
     let mut code = 0;
-    let _ = unsafe { GetExitCodeProcess(process, &mut code) };
+    unsafe { GetExitCodeProcess(process, &mut code) }
+        .map_err(|error| crate::windows_error("GetExitCodeProcess", error))?;
     Err(super::exited(code, BEFORE_PROGRAM))
 }
 

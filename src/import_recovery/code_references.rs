@@ -171,7 +171,7 @@ fn referenced_candidate(
         || (in_data && is_zero_bounded(memory, slot, width));
     if !placed {
         let counter = match in_data {
-            true => &mut plan.lone_slots_dropped,
+            true => &mut plan.counts.lost_import_slots,
             false => &mut plan.counts.slots_outside_data_sections,
         };
         *counter = counter.saturating_add(1);

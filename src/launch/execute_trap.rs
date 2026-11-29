@@ -1,14 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Memory::{MEM_COMMIT, PAGE_PROTECTION_FLAGS};
 
 use super::remote_memory::{
-    allow_execute_from, grants_execute, is_read_execute, protect, read_execute, without_execute,
+    allow_execute, grants_execute, is_read_execute, protect, read_execute, without_execute,
 };
 use crate::pe::PAGE_SIZE;
-use crate::process::{MAX_REGIONS, query_region, walk_regions};
+use crate::process::{MAX_REGIONS, MemoryRegion, query_region, walk_regions};
 
 const MAX_STUB: usize = 0x40; // pecompact entry stub
 
@@ -34,6 +34,8 @@ pub(super) struct Trap {
     code: Vec<Range<usize>>,
     stripped: BTreeMap<usize, Stripped>, // by page
     hole: Option<Hole>,
+    armed: bool,
+    executable_since: BTreeSet<usize>, // pages found executable again after the first arm
 }
 
 impl Trap {
@@ -49,6 +51,8 @@ impl Trap {
                 .collect(),
             stripped: BTreeMap::new(),
             hole: None,
+            armed: false,
+            executable_since: BTreeSet::new(),
         }
     }
 
@@ -63,6 +67,8 @@ impl Trap {
         if protect(process, pages.start, pages.len(), read_execute(protection)).is_none() {
             return false;
         }
+        self.executable_since
+            .extend(pages.clone().step_by(PAGE_SIZE));
 
         self.hole = Some(Hole {
             pages,
@@ -104,6 +110,16 @@ impl Trap {
         &self.code
     }
 
+    // where trapped code starts again past an address outside it
+    pub(super) fn next_trapped(&self, address: usize) -> usize {
+        self.code
+            .iter()
+            .map(|range| range.start)
+            .filter(|start| *start > address)
+            .min()
+            .unwrap_or(usize::MAX)
+    }
+
     pub(super) fn covers(&self, address: usize) -> bool {
         self.code.iter().any(|range| range.contains(&address))
     }
@@ -122,46 +138,63 @@ impl Trap {
             .collect();
 
         for page in pages.step_by(PAGE_SIZE) {
-            allow_execute_from(process, page);
+            allow_execute(process, page, page + PAGE_SIZE);
         }
     }
 
     pub(super) fn arm(&mut self, process: HANDLE) {
-        for range in &self.code {
+        for index in 0..self.code.len() {
+            let range = self.code[index].clone();
             let mut at = range.start;
 
             for _region in 0..MAX_REGIONS {
                 let Some(found) = query_region(process, at).filter(|_| at < range.end) else {
                     break;
                 };
-                let protection = PAGE_PROTECTION_FLAGS(found.protect);
-                let hole = self.hole.as_ref().map(|hole| &hole.pages);
-                let pages = piece(at..found.end().min(range.end), hole);
-                let in_hole = hole.is_some_and(|hole| hole.contains(&pages.start));
-                let held = in_hole && is_read_execute(protection);
-                let stepping = self.hole.as_ref().is_some_and(|hole| hole.stepping);
-                if in_hole && !held && !stepping {
-                    self.hole = None;
-                }
-
-                let left = without_execute(protection);
-                if !held
-                    && found.state == MEM_COMMIT.0
-                    && grants_execute(protection)
-                    && protect(process, pages.start, pages.len(), left).is_some()
-                {
-                    let stripped = Stripped {
-                        wanted: protection,
-                        left,
-                    };
-                    for page in pages.clone().step_by(PAGE_SIZE) {
-                        self.stripped.insert(page, stripped);
-                    }
-                }
-
-                at = pages.end;
+                at = self.arm_run(process, &found, at..found.end().min(range.end));
             }
         }
+        self.armed = true;
+    }
+
+    // one protection run, the hole's pages kept; returns where the next starts
+    fn arm_run(&mut self, process: HANDLE, found: &MemoryRegion, run: Range<usize>) -> usize {
+        let protection = PAGE_PROTECTION_FLAGS(found.protect);
+        let hole = self.hole.as_ref().map(|hole| &hole.pages);
+        let pages = piece(run, hole);
+        let in_hole = hole.is_some_and(|hole| hole.contains(&pages.start));
+        let held = in_hole && is_read_execute(protection);
+        let stepping = self.hole.as_ref().is_some_and(|hole| hole.stepping);
+        if in_hole && !held && !stepping {
+            self.hole = None;
+        }
+
+        let left = without_execute(protection);
+        let strippable = !held && found.state == MEM_COMMIT.0 && grants_execute(protection);
+        if strippable && protect(process, pages.start, pages.len(), left).is_some() {
+            let stripped = Stripped {
+                wanted: protection,
+                left,
+            };
+            self.record_stripped(pages.clone(), stripped);
+        }
+
+        pages.end
+    }
+
+    fn record_stripped(&mut self, pages: Range<usize>, stripped: Stripped) {
+        for page in pages.clone().step_by(PAGE_SIZE) {
+            self.stripped.insert(page, stripped);
+        }
+        if self.armed {
+            self.executable_since.extend(pages.step_by(PAGE_SIZE)); // executable again after the first arm
+        }
+    }
+
+    // never executable since armed: nothing ran there natively
+    pub(super) fn could_have_run(&self, address: usize) -> bool {
+        self.executable_since
+            .contains(&(address & !(PAGE_SIZE - 1)))
     }
 
     pub(super) fn release(&self, process: HANDLE) {

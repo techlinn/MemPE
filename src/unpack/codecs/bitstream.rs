@@ -9,14 +9,10 @@ pub(crate) trait Bits {
     fn byte(&mut self) -> Decoded<u8>;
 
     fn gamma(&mut self) -> Decoded<u32> {
-        self.gamma_ending(0)
-    }
-
-    fn gamma_ending(&mut self, stop: u32) -> Decoded<u32> {
         let mut value = 1u32;
         loop {
             value = value.checked_mul(2).ok_or(DecodeError::Corrupt)? | self.bit()?;
-            if self.bit()? == stop {
+            if self.bit()? == 0 {
                 return Ok(value);
             }
         }

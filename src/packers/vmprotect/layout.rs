@@ -4,8 +4,8 @@ use super::OWN_SECTIONS;
 use crate::packers::sections_before;
 use crate::pe::bytes::{entropy, read_u32};
 use crate::pe::{
-    DELAY_IMPORT_DIRECTORY, EXCEPTION_DIRECTORY, IMAGE_SCN_MEM_WRITE, IMPORT_DIRECTORY,
-    LOAD_CONFIG_DIRECTORY, PeImage, PeModel, Rva, SectionModel, TLS_DIRECTORY,
+    DELAY_IMPORT_DIRECTORY, EXCEPTION_DIRECTORY, IMPORT_DIRECTORY, LOAD_CONFIG_DIRECTORY, PeImage,
+    PeModel, Rva, SectionModel, TLS_DIRECTORY,
 };
 use crate::unpack::x86::branches::{CALL_REL32, rel32_target};
 use crate::unpack::x86::opcodes::PUSH_IMM32;
@@ -184,7 +184,7 @@ fn vm_sections(model: &PeModel, entry: usize) -> bool {
     ) else {
         return false;
     };
-    let writable = |section: &SectionModel| section.characteristics() & IMAGE_SCN_MEM_WRITE != 0;
+    let writable = SectionModel::is_writable;
 
     code.is_executable()
         && !writable(code)

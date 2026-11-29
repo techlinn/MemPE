@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
 
 use crate::pe::exports::ExportIndex;
 use crate::pe::process_memory::ProcessMemory;
+use crate::unpack::Origin;
 use crate::unpack::x86::branches::{fixed_address, is_near_immediate};
 use crate::unpack::x86::{Argument, WrappedCall};
 
@@ -33,15 +36,11 @@ const SAME_AS: &[(&str, [Argument; 4], &str)] = &[
     ),
 ];
 
-pub(crate) fn wrapped_import(
-    exports: &ExportIndex,
-    memory: &ProcessMemory<'_>,
-    bits: u32,
-    wrapped: &WrappedCall,
-) -> Option<u64> {
+pub(crate) fn wrapped_import(origin: &Origin<'_>, bits: u32, wrapped: &WrappedCall) -> Option<u64> {
+    let (exports, memory) = (origin.exports, origin.memory);
     let api = match exports.resolve(usize::try_from(wrapped.api).ok()?) {
         Some(_) => wrapped.api,
-        None => hooked_export(exports, memory, bits, wrapped.api)
+        None => hooked_export(origin, bits, wrapped.api)
             .or_else(|| through_trampoline(exports, memory, bits, wrapped.api))?,
     };
     let called = exports.resolve(usize::try_from(api).ok()?)?;
@@ -57,20 +56,32 @@ pub(crate) fn wrapped_import(
     u64::try_from(address).ok()
 }
 
-fn hooked_export(
+fn hooked_export(origin: &Origin<'_>, bits: u32, landing: u64) -> Option<u64> {
+    let hook = jumps_end(origin.memory, bits, landing)?;
+    *origin
+        .hooked_exports
+        .get_or_init(|| hook_ends(origin.exports, origin.memory, bits))
+        .get(&hook)?
+}
+
+// where each export that opens with a jump ends up, none when two share it
+fn hook_ends(
     exports: &ExportIndex,
     memory: &ProcessMemory<'_>,
     bits: u32,
-    landing: u64,
-) -> Option<u64> {
-    let hook = jumps_end(memory, bits, landing)?;
-    let mut hooked = exports.addresses().filter(|address| {
+) -> HashMap<u64, Option<u64>> {
+    let mut ends: HashMap<u64, Option<u64>> = HashMap::new();
+    for address in exports.addresses().map(|address| address as u64) {
         let opens_with_jump =
-            copied_then_jump(memory, bits, *address as u64).is_some_and(|(copied, _)| copied == 0);
-        opens_with_jump && jumps_end(memory, bits, *address as u64) == Some(hook)
-    });
-    let export = hooked.next()?;
-    hooked.next().is_none().then_some(export as u64)
+            copied_then_jump(memory, bits, address).is_some_and(|(copied, _)| copied == 0);
+        let Some(end) = jumps_end(memory, bits, address).filter(|_| opens_with_jump) else {
+            continue;
+        };
+        ends.entry(end)
+            .and_modify(|export| *export = None)
+            .or_insert(Some(address));
+    }
+    ends
 }
 
 fn jumps_end(memory: &ProcessMemory<'_>, bits: u32, start: u64) -> Option<u64> {

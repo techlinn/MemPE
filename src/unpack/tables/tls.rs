@@ -50,7 +50,8 @@ pub(crate) fn restore_tls(
             Some((rva, Some(BY_TEMPLATE)))
         })
         .or_else(|| {
-            let rva = find_tls_by_shape(restored, copy, kind, base, &image)?;
+            let writable = model.writable_ranges();
+            let rva = find_tls_by_shape(restored, copy, kind, base, &image, &writable)?;
             Some((rva, Some(BY_SHAPE)))
         })
         .or_else(|| {
@@ -165,6 +166,7 @@ fn find_tls_by_shape(
     kind: PeKind,
     base: usize,
     image: &Range<usize>,
+    writable: &[Range<usize>],
 ) -> Option<usize> {
     let width = kind.pointer_width();
     let pointer =
@@ -184,7 +186,9 @@ fn find_tls_by_shape(
     unique(image.clone().step_by(SCAN_STEP).filter(|at| {
         let template = pointer(*at, TLS_START_FIELD).and_then(rva);
         let end = pointer(*at, TLS_END_FIELD).and_then(|end| end.checked_sub(base));
-        let index = pointer(*at, TLS_INDEX_FIELD).and_then(rva);
+        let index = pointer(*at, TLS_INDEX_FIELD)
+            .and_then(rva)
+            .filter(|index| writable.iter().any(|section| section.contains(index))); // the loader stores the index there
         let callbacks = pointer(*at, TLS_CALLBACKS_FIELD);
 
         *at != copy

@@ -10,20 +10,10 @@ use super::mutated_function::{Body, End};
 use crate::unpack::x86::branches::{
     instructions, is_immediate, is_near_immediate, near_jump, retarget,
 };
-use crate::unpack::x86::opcodes::PUSH_REG;
+use crate::unpack::x86::opcodes::{PUSH_REG, intel_nop};
 
 const ALIGNMENT: u64 = 16; // loop heads padded to this
-const NOPS: [&[u8]; 9] = [
-    &[],
-    &[0x90],
-    &[0x66, 0x90],
-    &[0x0F, 0x1F, 0x00],
-    &[0x0F, 0x1F, 0x40, 0x00],
-    &[0x0F, 0x1F, 0x44, 0x00, 0x00],
-    &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
-    &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
-    &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
-]; // intel's multi-byte nops
+const PLAIN_NOP: usize = 8; // msvc pads longer nops with operand size prefixes
 const OPERAND_SIZE: u8 = 0x66;
 const LONGEST_NOP: usize = 15; // msvc max nop with 66 prefixes
 
@@ -320,9 +310,9 @@ pub(super) fn nops(length: usize) -> Vec<u8> {
 }
 
 fn nop(length: usize) -> Vec<u8> {
-    let plain = length.min(NOPS.len() - 1);
+    let plain = length.min(PLAIN_NOP);
     let mut bytes = vec![OPERAND_SIZE; length - plain];
-    bytes.extend_from_slice(NOPS[plain]);
+    bytes.extend_from_slice(intel_nop(plain));
     bytes
 }
 

@@ -102,7 +102,10 @@ pub(crate) fn entry_kind<'a>(
                     false => EntryKind::Api,
                 };
             };
-            cpu.gpr[RSP] = cpu.gpr[RSP].wrapping_add(width as u64 + api_cleanup(&cpu, bits));
+            let Some(cleanup) = api_cleanup(&cpu, bits) else {
+                return EntryKind::Unknown;
+            };
+            cpu.gpr[RSP] = cpu.gpr[RSP].wrapping_add(width as u64 + cleanup);
             cpu.rip = back;
             changed.push(Register::RAX);
             continue;
@@ -200,7 +203,10 @@ fn comes_back(cpu: &mut Cpu<'_>, call: &EarlyCall, width: usize) -> bool {
             else {
                 return false;
             };
-            cpu.gpr[RSP] = cpu.gpr[RSP].wrapping_add(width as u64 + api_cleanup(cpu, cpu.bits));
+            let Some(cleanup) = api_cleanup(cpu, cpu.bits) else {
+                return false;
+            };
+            cpu.gpr[RSP] = cpu.gpr[RSP].wrapping_add(width as u64 + cleanup);
             cpu.rip = back;
             continue;
         }
@@ -214,11 +220,11 @@ fn comes_back(cpu: &mut Cpu<'_>, call: &EarlyCall, width: usize) -> bool {
     false
 }
 
-// stdcall apis pop their args
-fn api_cleanup(cpu: &Cpu<'_>, bits: u32) -> u64 {
+// stdcall apis pop their args; unknown fails closed
+fn api_cleanup(cpu: &Cpu<'_>, bits: u32) -> Option<u64> {
     match bits {
-        64 => 0,
-        _ => cpu.stdcall_cleanup(cpu.rip).unwrap_or(0),
+        64 => Some(0),
+        _ => cpu.stdcall_cleanup(cpu.rip),
     }
 }
 

@@ -1,11 +1,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
-use super::{Functions, Packed, jumps_into, opens_section_or_follows_padding};
+use super::{Functions, Packed, jumps_into};
+use crate::packers::oreans::opens_section_or_follows_padding;
 use crate::pe::bytes::{read_pointer, write_u32};
 use crate::pe::{DLL_PROCESS_ATTACH, PeKind};
 use crate::unpack::tables::unique;
-use crate::unpack::x86::branches::{CALL_REL32, JUMP_REL32, rel32_target};
+use crate::unpack::x86::branches::{CALL_REL32, JUMP_REL32, rel32_sites};
 use crate::unpack::x86::compiler_entry::{compiler_entry, msvc_startup_stub, sets_cookie};
 use crate::unpack::x86::{Landing, WrapperLeadsTo};
 use crate::unpack::{PackerReport, Part};
@@ -33,7 +34,8 @@ pub(super) fn restore(
         Some(_) => None,
         None => search.obfuscated_entry(stored, report),
     };
-    let entry = compiled.or(obfuscated).or(stored);
+    let launched = packed.origin.launch_entry(&packed.code);
+    let entry = compiled.or(obfuscated).or(launched).or(stored);
 
     let written = entry
         .and_then(|entry| u32::try_from(entry).ok())
@@ -43,10 +45,11 @@ pub(super) fn restore(
         .filter(|_| written)
         .and_then(|at| search.msvc_startup(restored, at));
 
-    let found_by = match (compiled, obfuscated) {
-        (Some(_), _) => "compiler_startup",
-        (None, Some(_)) => "vm_jump_fits",
-        (None, None) => "kept_uncalled_address",
+    let found_by = match (compiled, obfuscated, launched) {
+        (Some(_), _, _) => "compiler_startup",
+        (None, Some(_), _) => "vm_jump_fits",
+        (None, None, Some(_)) => "first_program_code",
+        (None, None, None) => "kept_uncalled_address",
     };
     match (entry, obfuscated, rebuilt) {
         (None, _, _) => report.failed_with(Part::EntryPoint, "no_candidate"),
@@ -107,12 +110,11 @@ impl Search<'_> {
             return None;
         }
 
-        unique(
-            candidates
-                .into_iter()
-                .filter(enters_vm)
-                .filter(|at| stored == Some(*at) || self.starts_msvc_runtime(*at)),
-        )
+        unique(candidates.into_iter().filter(enters_vm).filter(|at| {
+            stored == Some(*at)
+                || self.starts_msvc_runtime(*at)
+                || self.lands_where_launch_stopped(*at)
+        }))
     }
 
     fn where_entry_leads(&mut self, entry: usize) -> Option<String> {
@@ -127,6 +129,18 @@ impl Search<'_> {
             .map(|rva| format!("{rva:#x}"))
             .collect();
         Some(reached.join(","))
+    }
+
+    // the vm hands over where the live process first ran program code
+    fn lands_where_launch_stopped(&mut self, entry: usize) -> bool {
+        let Some(start) = self.packed.origin.program_start else {
+            return false;
+        };
+        let base = self.packed.origin.base as u64;
+
+        self.first_landings(entry, 1)
+            .and_then(|landings| landings.first().map(|landing| landing.address))
+            .is_some_and(|landing| landing == base + start as u64)
     }
 
     fn starts_msvc_runtime(&mut self, entry: usize) -> bool {
@@ -225,11 +239,8 @@ fn stored_entry(bytes: &[u8], packed: &Packed<'_>) -> Option<usize> {
         }
     }
 
-    let called: BTreeSet<usize> = code
-        .iter()
-        .flat_map(|range| range.clone())
-        .filter(|at| matches!(bytes.get(*at), Some(&CALL_REL32 | &JUMP_REL32)))
-        .filter_map(|at| rel32_target(bytes, at))
+    let called: BTreeSet<usize> = rel32_sites(bytes, code, &[CALL_REL32, JUMP_REL32])
+        .map(|(_, target)| target)
         .collect();
 
     unique(
