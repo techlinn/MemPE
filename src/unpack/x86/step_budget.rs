@@ -17,7 +17,7 @@ const UNMETERED: Meter = Meter {
 
 thread_local! {
     static METER: Cell<Meter> = const { Cell::new(UNMETERED) };
-    static LEFT: Cell<u64> = const { Cell::new(u64::MAX) }; // burnt every step
+    static LEFT: Cell<u64> = const { Cell::new(u64::MAX) };
 }
 
 pub(crate) struct Metered<T> {
@@ -27,7 +27,6 @@ pub(crate) struct Metered<T> {
     pub(crate) skipped_api_calls: usize,
 }
 
-// one budget per unpack, emulation outside it runs unmetered
 pub(crate) fn metered<T>(run: impl FnOnce() -> T) -> Metered<T> {
     let outer_meter = METER.replace(UNMETERED);
     let outer_left = LEFT.replace(STEPS_PER_UNPACK);

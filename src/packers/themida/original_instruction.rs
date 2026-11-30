@@ -32,7 +32,7 @@ const UNARY: [Mnemonic; 4] = [Mnemonic::Inc, Mnemonic::Dec, Mnemonic::Neg, Mnemo
 pub(super) struct Simplified {
     pub(super) code: Vec<Instruction>,
     pub(super) flags_dead: bool,
-    pub(super) alternatives: Vec<Instruction>, // the lone instruction's equals, most likely first
+    pub(super) alternatives: Vec<Instruction>,
     pub(super) flag_free: Vec<Instruction>,
 }
 
@@ -144,14 +144,13 @@ impl<'a> Block<'a> {
             .filter(|insn| FLAG_ONLY.contains(&insn.mnemonic()))
             .peekable();
         if compares.peek().is_some() {
-            let compare = only(compares.filter(stands_in))?; // junk may hold its own compare
+            let compare = only(compares.filter(stands_in))?;
             return Some(Simplified::kept(vec![compare]));
         }
 
         self.matching(FlagsAfter::Live, habits)
     }
 
-    // themida swaps in forms no compiler writes
     fn in_the_programs_own_form(&self, found: Simplified, habits: &Habits) -> Simplified {
         let [only] = found.code[..] else {
             return found;
@@ -199,7 +198,7 @@ impl<'a> Block<'a> {
             || self.unshifted.iter().any(live)
             || self.built()?.iter().any(live);
         if any_live {
-            return None; // refused for two fitting readings, not for its flags
+            return None;
         }
 
         let mut tiers = [FlagsAfter::Conditions, FlagsAfter::Dead]
@@ -220,7 +219,7 @@ impl<'a> Block<'a> {
         }
 
         let stands_in = |candidate: &Instruction| {
-            (flags == FlagsAfter::Live || !added(probe, candidate)) // a flags-only stand-in would just copy the junk's flags
+            (flags == FlagsAfter::Live || !added(probe, candidate))
                 && probe.matches(&self.expected, std::slice::from_ref(candidate), flags)
         };
         let preferred = |mut found: Vec<Instruction>| {
@@ -228,7 +227,7 @@ impl<'a> Block<'a> {
                 (
                     Reverse(habits.count(insn)),
                     encoded_length(insn, probe.bits),
-                ) // the form this program's compiler wrote most
+                )
             });
             found
         };
@@ -241,7 +240,7 @@ impl<'a> Block<'a> {
             .copied()
             .filter(stands_in)
             .collect();
-        equals.extend(preferred(built)); // kept by themida first
+        equals.extend(preferred(built));
         Simplified::choosing(equals)
     }
 
@@ -255,7 +254,7 @@ impl<'a> Block<'a> {
                     std::slice::from_ref(&candidate),
                     *flags,
                 )
-            })?; // junk in the new frame often leaves junk flags too
+            })?;
         let allocated = Simplified::kept(vec![candidate]);
         Some(match flags {
             FlagsAfter::Live => allocated,
@@ -294,7 +293,7 @@ impl<'a> Candidates<'a> {
         let delta = |trial: &Trial| trial.after[RSP].wrapping_sub(trial.before[RSP]) as i64;
         let stack_delta = delta(trials.first()?);
         if trials.iter().any(|trial| delta(trial) != stack_delta) {
-            return None; // varying stack delta, not one insn
+            return None;
         }
 
         let changed = (0..gpr_count(bits))
@@ -500,7 +499,7 @@ impl<'a> Candidates<'a> {
             0 => return None,
             bits if bits <= 0xFF => 1,
             bits if bits <= 0xFFFF => 2,
-            _ if self.bits == 32 || cleared_high => 4, // 32-bit write clears the upper half
+            _ if self.bits == 32 || cleared_high => 4,
             _ => 8,
         })
     }
@@ -564,7 +563,7 @@ fn unshifted(insn: &Instruction, bits: u32, stack_offset: i64) -> Instruction {
     if reads_stack {
         let displacement = signed(insn.memory_displacement64(), bits)
             .wrapping_add(addressing_offset(insn, bits, stack_offset));
-        original.set_memory_displacement64(displacement as u64); // as seen before the junk moved the stack
+        original.set_memory_displacement64(displacement as u64);
         original.set_memory_displ_size(displacement_size(displacement, insn.memory_base(), bits));
     }
     original
@@ -581,7 +580,7 @@ fn memory_of(insn: &Instruction, bits: u32, stack_offset: i64) -> Memory {
     let base = insn.memory_base();
     let shift = match base == stack_pointer(bits) {
         true => addressing_offset(insn, bits, stack_offset),
-        false => 0, // rip-relative is already absolute
+        false => 0,
     };
     let displacement = signed(insn.memory_displacement64(), bits).wrapping_add(shift);
     let size = insn.memory_size().size();

@@ -24,7 +24,7 @@ const BITMAP_WIDTH_OFFSET: usize = 4;
 const BITMAP_HEIGHT_OFFSET: usize = 8; // height counts the mask too
 const BITMAP_PLANES_OFFSET: usize = 12;
 const BITMAP_BITS_OFFSET: usize = 14;
-const FULL_ICON_SIZE: u32 = 256; // stored as 0 in a one byte field
+const FULL_ICON_SIZE: u32 = 256;
 const PAIRED_IN_ORDER: &str = "paired_by_id_order";
 
 pub(crate) fn repair_icon_groups(
@@ -82,7 +82,7 @@ pub(crate) fn repair_icon_groups(
                     referenced.insert(u32::from(id));
                 }
                 None if stub_wrote => broken.push(entry),
-                None => {} // the program's own mismatch
+                None => {}
             }
         }
     }
@@ -95,10 +95,10 @@ pub(crate) fn repair_icon_groups(
         .iter()
         .filter(|(id, ..)| !referenced.contains(id))
         .map(|(id, rva, size)| (*id, *rva, *size))
-        .collect::<Vec<_>>(); // icons numbered in group order
+        .collect::<Vec<_>>();
     spare.sort_unstable();
     if spare.len() != broken.len() {
-        return Restoration::Failed; // no one to one pairing
+        return Restoration::Failed;
     }
     let pairs = broken.len();
 

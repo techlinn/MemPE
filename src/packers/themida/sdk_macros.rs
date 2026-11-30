@@ -25,7 +25,7 @@ const STRING_SECTION: &[u8; 8] = b".strings";
 const FILLER_LEN: usize = 2; // mov reg, reg filler
 const MIN_FILLER_RUN: usize = 3;
 const LEA_LEN: usize = 7; // lea r64, [rip+disp32]
-const ZERO_EXTENDING: usize = 4; // x64 clears the upper half on a 32-bit write
+const ZERO_EXTENDING: usize = 4;
 
 pub(super) fn clean(
     restored: &mut Vec<u8>,
@@ -163,7 +163,7 @@ fn hidden_strings(restored: &[u8], packed: &Packed<'_>) -> EngineCalls {
     let mut calls: Vec<_> = packed
         .branches_into_tail(restored)
         .into_iter()
-        .filter(|branch| branch.call) // string push/load swapped for an engine call
+        .filter(|branch| branch.call)
         .collect();
     let mut found = EngineCalls {
         hidden: Vec::new(),
@@ -297,7 +297,7 @@ fn place_strings(restored: &mut Vec<u8>, packed: &Packed<'_>, hidden: &[Hidden])
             .ok()
             .filter(|value| value & DYNAMIC_BASE != 0);
         if let Some(value) = relocatable {
-            placed.fixed_base = write_u16(restored, flags, value & !DYNAMIC_BASE).is_ok(); // x86 loads are absolute
+            placed.fixed_base = write_u16(restored, flags, value & !DYNAMIC_BASE).is_ok();
         }
     }
 

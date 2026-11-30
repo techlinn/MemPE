@@ -2,9 +2,9 @@ use super::bitstream::Bits;
 use super::{DecodeError, Decoded};
 use super::{copy_match, output_buffer};
 
-const REPEAT_OFFSET: u32 = 2; // gamma offset 2 repeats the last offset
+const REPEAT_OFFSET: u32 = 2;
 const OFFSET_BIAS: u32 = 3;
-const OFFSET_HIGH_SCALE: u32 = 0x100; // a byte holds the low part
+const OFFSET_HIGH_SCALE: u32 = 0x100;
 const LONG_OFFSET: u32 = 0x7D00;
 const MEDIUM_OFFSET: u32 = 0x500;
 const SHORT_OFFSET: u32 = 0x80;
@@ -12,8 +12,8 @@ const NEAR_BITS: u32 = 4;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Variant {
-    Original, // < 0.30: every offset 2 repeats
-    Classic,  // aplib >= 0.30 offset rule
+    Original,
+    Classic,
 }
 
 pub(crate) fn decompress_exact(bits: impl Bits, size: usize, variant: Variant) -> Decoded<Vec<u8>> {
@@ -34,7 +34,6 @@ pub(crate) fn decompress(mut bits: impl Bits, size: usize, variant: Variant) -> 
 
     loop {
         if output.len() > size {
-            // only the end marker may follow a full buffer
             return Err(DecodeError::Overrun);
         }
 

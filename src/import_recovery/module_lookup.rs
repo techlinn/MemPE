@@ -182,7 +182,7 @@ fn packed_entry(
             let listed_name = exports
                 .names_in(value, module)
                 .find(|name| names.contains(*name))
-                .or_else(host_name); // an api set is named by its host
+                .or_else(host_name);
             match listed_name {
                 Some(name) => Some(listed(Some(name.to_owned()), 0, false)),
                 None => exports

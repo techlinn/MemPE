@@ -77,7 +77,7 @@ pub(super) fn restore(
 
 struct Search<'a> {
     packed: &'a Packed<'a>,
-    landings: HashMap<(usize, usize), Option<Vec<Landing>>>, // by entry and landings wanted
+    landings: HashMap<(usize, usize), Option<Vec<Landing>>>,
 }
 
 impl Search<'_> {
@@ -131,7 +131,6 @@ impl Search<'_> {
         Some(reached.join(","))
     }
 
-    // the vm hands over where the live process first ran program code
     fn lands_where_launch_stopped(&mut self, entry: usize) -> bool {
         let Some(start) = self.packed.origin.program_start else {
             return false;
@@ -169,7 +168,7 @@ impl Search<'_> {
         let packed = self.packed;
         let runner = packed.runner();
         let native: Vec<Range<u64>> = packed.code.iter().map(|range| packed.va(range)).collect();
-        let loader_call = [runner.base, DLL_PROCESS_ATTACH, 0]; // how windows calls a dll's entry
+        let loader_call = [runner.base, DLL_PROCESS_ATTACH, 0];
         let arguments = match packed.model().is_dll {
             true => &loader_call[..],
             false => &[],
@@ -235,7 +234,7 @@ fn stored_entry(bytes: &[u8], packed: &Packed<'_>) -> Option<usize> {
 
         pointed.insert(rva);
         if pointed.len() > MAX_STORED_POINTERS {
-            return None; // chance hits in big x86 images
+            return None;
         }
     }
 

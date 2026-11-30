@@ -15,7 +15,8 @@ use crate::pe::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, 
 use crate::pe::{PE32_MAGIC, PE32_PLUS_MAGIC};
 use crate::pe::{PeKind, PeModel};
 use crate::pe::{SECTION_CHARACTERISTICS_OFFSET, SECTION_VIRTUAL_SIZE_OFFSET};
-use crate::unpack::{HeaderSource, Origin, PackerFindings, Unpacked};
+use crate::unpack::tables::{pogo_parts, pogo_tls_directory, restore_program_tables};
+use crate::unpack::{HeaderSource, Origin, PackerFindings, PackerId, PackerReport, Unpacked};
 use crate::{AppError, AppResult};
 
 const MAX_DISK_HEADERS: usize = 1024 * 1024;
@@ -25,6 +26,7 @@ pub(super) struct Source<'a> {
     pub(super) disk_headers_used: bool,
     pub(super) salvaged_headers: bool,
     pub(super) packer: Option<PackerFindings>,
+    pub(super) generic: Option<PackerReport>,
     pub(super) patched_sections: usize,
 }
 
@@ -32,6 +34,7 @@ pub(super) struct Source<'a> {
 pub(super) struct Protections<'a> {
     pub(super) regions: &'a [RegionProtection],
     pub(super) page_flags: &'a [u8],
+    pub(super) ran: Option<usize>,
 }
 
 pub(super) struct Resolution<'a> {
@@ -90,6 +93,7 @@ pub(super) fn resolve_source_bytes<'a>(
                 disk_headers_used: captured.disk_headers_used,
                 salvaged_headers: captured.salvaged_headers,
                 packer: Some(findings.clone()),
+                generic: None,
                 patched_sections: 0,
             };
             let fallback = Fallback { captured, findings };
@@ -99,15 +103,57 @@ pub(super) fn resolve_source_bytes<'a>(
                 fallback: Some(fallback),
             })
         }
-        detected => Ok(Resolution {
-            source: captured_source(
+        detected => {
+            let mut source = captured_source(
                 captured,
                 evidence,
                 detected.map(|unpacked| unpacked.findings),
-            )?,
-            fallback: None,
-        }),
+            )?;
+            if source.packer.is_none() {
+                source.generic =
+                    restore_tables_before_stub(&mut source, &origin, origin.program_start)?;
+            }
+
+            Ok(Resolution {
+                source,
+                fallback: None,
+            })
+        }
     }
+}
+
+fn restore_tables_before_stub(
+    source: &mut Source<'_>,
+    origin: &Origin<'_>,
+    started: Option<usize>,
+) -> AppResult<Option<PackerReport>> {
+    let Some(started) = started else {
+        return Ok(None);
+    };
+    let model = parse_memory_image(&source.bytes)?.into_model();
+    let stub = super::stub_section(&model, &source.bytes, started).map(|stub| stub.start);
+    let Some(end) = stub.filter(|start| started < *start) else {
+        return Ok(None);
+    };
+
+    let mut report = PackerReport::new(PackerId::Unidentified, None);
+    report.recognised_by("launch_stub");
+    let writable = origin.writable_sections(&model);
+    let bytes = source.bytes.to_mut();
+    let linker_place = pogo_parts(bytes, &model, end)
+        .as_deref()
+        .and_then(pogo_tls_directory);
+    restore_program_tables(
+        bytes,
+        &model,
+        origin.base,
+        end,
+        &writable,
+        linker_place,
+        &mut report,
+    );
+
+    Ok(report.restored_anything().then_some(report))
 }
 
 fn captured_source<'a>(
@@ -128,6 +174,7 @@ fn captured_source<'a>(
         disk_headers_used: captured.disk_headers_used,
         salvaged_headers: captured.salvaged_headers,
         packer,
+        generic: None,
         patched_sections: patches.sections,
     })
 }
@@ -179,7 +226,7 @@ fn restore_dos_header(bytes: Cow<'_, [u8]>, nt_offset: usize) -> Cow<'_, [u8]> {
 
     let mut restored = bytes.to_vec();
     let written = write_u16(&mut restored, 0, DOS_MAGIC)
-        .and_then(|()| write_u32(&mut restored, DOS_LFANEW_OFFSET, lfanew)); // folded header: e_lfanew is a field
+        .and_then(|()| write_u32(&mut restored, DOS_LFANEW_OFFSET, lfanew));
 
     match written.is_ok() && parse_memory_image(&restored).is_ok() {
         true => Cow::Owned(restored),
@@ -290,7 +337,7 @@ fn section_header_patches(
     let mut patches = HeaderPatches::default();
     let regions = evidence.regions;
 
-    if regions.is_empty() {
+    if regions.is_empty() && evidence.ran.is_none() {
         return Ok(patches);
     }
 
@@ -306,8 +353,14 @@ fn section_header_patches(
         let declared = section.held_size() as usize;
         let expanded = expanded_section_length(memory, regions, start, limit, declared);
         let section_end = start.saturating_add(expanded).min(limit);
-        let characteristics =
+        let mut characteristics =
             recovered_characteristics(section.characteristics(), evidence, start, section_end);
+        if evidence
+            .ran
+            .is_some_and(|ran| (start..section_end).contains(&ran))
+        {
+            characteristics |= IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ;
+        }
         let before = patches.fields.len();
 
         if expanded > declared {
@@ -386,7 +439,6 @@ fn recovered_characteristics(
             recovered |= IMAGE_SCN_MEM_READ;
         }
 
-        // write needs a page that was written while writable
         if region.writable && any_page_written(evidence.page_flags, shared) {
             recovered |= IMAGE_SCN_MEM_WRITE;
         }

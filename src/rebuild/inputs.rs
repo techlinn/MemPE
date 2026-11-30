@@ -47,7 +47,6 @@ impl EntryPointRva {
         self
     }
 
-    // where launch mode saw the program start, unless a callback
     pub(crate) fn program_start(self) -> Option<usize> {
         (self.is_observed() && !self.callback_shaped).then_some(self.rva as usize)
     }

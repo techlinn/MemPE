@@ -56,7 +56,7 @@ pub(super) fn write_sections(
                 output,
                 header.saturating_add(SECTION_VIRTUAL_SIZE_OFFSET),
                 layout.model.mapped_size(),
-            )?; // zero VirtualSize means raw size
+            )?;
         }
 
         write_u32(
@@ -119,7 +119,6 @@ fn unique_replacement_name(
 ) -> Option<[u8; 8]> {
     let mut position = index.saturating_add(1);
 
-    // one more candidate than names taken
     for _attempt in 0..=taken.len() {
         let candidate = replacement_name(position)?;
 

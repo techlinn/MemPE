@@ -1,20 +1,20 @@
 use crate::unpack::x86::opcodes::{CALL_REL32, JUMP_REL32};
 
-const SITE: usize = 5; // opcode and rel32
+const SITE: usize = 5;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Stored {
     Le32,
     Be32,
-    Le24, // marker byte, then three bytes
+    Le24,
     Be24,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct CallFilter {
-    pub(crate) marks: Option<[u8; 2]>, // bytes left after a call and a jump
+    pub(crate) marks: Option<[u8; 2]>,
     pub(crate) stored: Stored,
-    pub(crate) counted_from: usize, // 0: opcode position, 1: operand's
+    pub(crate) counted_from: usize,
 }
 
 pub(crate) fn undo(code: &mut [u8], end: usize, filter: CallFilter) {

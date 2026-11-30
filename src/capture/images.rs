@@ -202,7 +202,7 @@ fn read_image_regions(
 
         let offset = read_base.saturating_sub(base);
         let length = read_end.saturating_sub(read_base);
-        let readable = is_readable(region.protect) || space.make_readable(read_base, length); // protectors drop access between uses
+        let readable = is_readable(region.protect) || space.make_readable(read_base, length);
         let lasting = lasting_protection(region.protect);
         evidence.push(RegionProtection {
             offset,
@@ -260,13 +260,13 @@ pub(super) fn annotate_images(process: HANDLE, images: &mut [CapturedImage]) {
                 FileIdentity::of_path(reported),
                 FileIdentity::of_path(mapped),
             ),
-            (Some(_), None) if !image.image_backed => FileBacking::Different, // private memory has no file behind it
+            (Some(_), None) if !image.image_backed => FileBacking::Different,
             _ => FileBacking::Unknown,
         };
         image.path_mismatch = match image.backing {
             FileBacking::Same => false,
             FileBacking::Different => true,
-            FileBacking::Unknown => image.path.is_some(), // an unconfirmed path is not trusted
+            FileBacking::Unknown => image.path.is_some(),
         };
 
         let mapped_name = mapped.as_deref().map(|path| basename(path).to_owned());

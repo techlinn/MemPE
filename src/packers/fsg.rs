@@ -45,7 +45,7 @@ const SUPPORT_SOURCE: usize = 8;
 const SUPPORT_STREAMS: usize = 12;
 const WORDS_END: u16 = 2;
 const WORDS_IMPORTS: u16 = 1;
-const WORDS_PAGE_BIAS: u16 = 2; // page + 2
+const WORDS_PAGE_BIAS: u16 = 2;
 const NO_SLACK: &str = "no_spare_page";
 const ENTRY_BY_EXIT_JUMP: &str = "stub_exit_jump";
 const DWORDS_END: u32 = 1;
@@ -75,7 +75,7 @@ struct Scheme {
     module: u8,
     ordinal: u8,
     end: u8,
-    name_shift: u8, // counted down
+    name_shift: u8,
 }
 
 #[derive(PartialEq)]
@@ -93,7 +93,7 @@ struct Decoded {
 #[derive(PartialEq)]
 struct Stream {
     destination: usize,
-    source: Option<usize>, // none: follows previous
+    source: Option<usize>,
     imports: bool,
 }
 
@@ -237,7 +237,7 @@ fn find_stubs(bytes: &[u8], base: usize, image: &Range<usize>) -> Vec<Stub> {
     }
 
     stubs.sort_by_key(|stub| stub.version.ends_with(MODIFIED_STUB));
-    stubs.truncate(MAX_CANDIDATES + 1); // one over: the caller refuses
+    stubs.truncate(MAX_CANDIDATES + 1);
     stubs
 }
 

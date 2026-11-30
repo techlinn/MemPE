@@ -1,15 +1,13 @@
-use std::collections::HashMap;
 use std::ops::Range;
 
 use iced_x86::{FlowControl, Mnemonic};
 
-use super::{Packer, resolved_import};
+use super::Packer;
 use crate::pe::bytes::{read_u32, relocation_block, relocation_words, write_u16, write_u32};
 use crate::pe::parse::parse_disk_image;
 use crate::pe::{
-    BASERELOC_DIRECTORY, BOUND_IMPORT_DIRECTORY, HINT_SIZE, IAT_DIRECTORY, IMPORT_DESCRIPTOR_SIZE,
-    IMPORT_DIRECTORY, MAX_IMPORT_DESCRIPTORS, MAX_IMPORTS, MAX_NAME_LENGTH, PeImage, PeKind,
-    PeModel, RELOCATION_BLOCK_HEADER, RESERVED_DIRECTORY, RESOURCE_DIRECTORY, Rva,
+    BASERELOC_DIRECTORY, BOUND_IMPORT_DIRECTORY, MAX_NAME_LENGTH, PeImage, PeKind, PeModel,
+    RELOCATION_BLOCK_HEADER, RESERVED_DIRECTORY, RESOURCE_DIRECTORY, Rva,
     SECTION_CHARACTERISTICS_OFFSET, SECTION_COUNT_OFFSET, SECTION_HEADER_SIZE, SectionModel,
 };
 use crate::unpack::codecs::aplib;
@@ -17,14 +15,14 @@ use crate::unpack::codecs::bitstream::ByteTags;
 use crate::unpack::codecs::call_filter::{self, CallFilter, Stored};
 use crate::unpack::codecs::lzx::{Tables, decompress};
 use crate::unpack::tables::{
-    MAX_RELOCATION_BLOCK, ORDINAL_FLAG, OriginalBytes, RELOCATION_BLOCK_SIZE_OFFSET, Restoration,
-    Search, THUNK_SIZE, flags_from_names, iat_span, imports_from_original, read_c_string,
-    recover_directories, restore_tls, return_moved_leaves, sole, unique,
+    MAX_RELOCATION_BLOCK, OriginalBytes, RELOCATION_BLOCK_SIZE_OFFSET, Restoration, Search,
+    flags_from_names, imports_from_original, read_c_string, restore_program_tables,
+    return_moved_leaves, sole, unique,
 };
 use crate::unpack::x86::branches::decode_at;
 use crate::unpack::{
-    ImportedFunction, ModuleImports, NameHints, Origin, PackerId, PackerImports, PackerReport,
-    Part, Refusal, Step, Unpacked, find_pattern, find_patterns, hex, need, pattern_at,
+    Origin, PackerId, PackerReport, Part, Refusal, Step, Unpacked, find_pattern, find_patterns,
+    hex, need, pattern_at,
 };
 
 const NAME: PackerId = PackerId::AsPack;
@@ -61,7 +59,7 @@ const LEGACY_STUB_START: &str = hex("60 E8 00 00 00 00 5D 81 ED");
 const IMPORT_LOAD: &str = hex("BE ?? ?? ?? ?? 8B 95 ?? ?? ?? ??"); // mov esi, rva / mov edx, [ebp+base]
 const IMPORT_RVA_OFFSET: usize = 1;
 const IMPORT_BASE_OFFSET: usize = 7;
-const IMPORT_FIELD_LOAD: &str = hex("8B B5 ?? ?? ?? ?? 8B 95 ?? ?? ?? ?? 03 F2"); // rva in stub data
+const IMPORT_FIELD_LOAD: &str = hex("8B B5 ?? ?? ?? ?? 8B 95 ?? ?? ?? ?? 03 F2");
 const IMPORT_FIELD_OFFSET: usize = 2;
 const IMPORT_FIELD_BASE_OFFSET: usize = 8;
 const LEGACY_IMPORT_LOAD: &str = hex("8B 95 ?? ?? ?? ?? 8B B5 ?? ?? ?? ?? 8B BD ?? ?? ?? ?? 03 F2");
@@ -69,16 +67,16 @@ const LEGACY_IMPORT_FIELD_OFFSET: usize = 8;
 const LEGACY_IMPORT_BASE_OFFSET: usize = 2;
 const RELOCATION_LOAD: &str = hex("C1 E8 10 ?? ?? 8B B5 ?? ?? ?? ??");
 const RELOCATION_FIELD_OFFSET: usize = 7;
-const BLOCK_LOOP: &str = hex("8D B5 ?? ?? ?? ?? 83 3E 00 0F 84"); // block table walk
+const BLOCK_LOOP: &str = hex("8D B5 ?? ?? ?? ?? 83 3E 00 0F 84");
 const BLOCK_LOOP_OFFSET: usize = 2;
 const BLOCK_FLAGS_LOAD: &str = hex("0F B7 47 14 8D 7C 07 F0 8D B5 ?? ?? ?? ??"); // >= 2.2
 const BLOCK_FLAGS_OFFSET: usize = 10;
-const SHORT_BLOCK_ENTRY: usize = 8; // rva and unpacked size
-const FLAGGED_BLOCK_ENTRY: usize = 12; // rva, unpacked size, characteristics
+const SHORT_BLOCK_ENTRY: usize = 8;
+const FLAGGED_BLOCK_ENTRY: usize = 12;
 const BLOCK_SIZE_OFFSET: usize = 4;
 const BLOCK_CHARACTERISTICS_OFFSET: usize = 8;
-const STORED_BLOCK: u32 = 0xFFFF_FEF2; // stored uncompressed
-const BLOCK_READ_SLACK: usize = 0x10E; // decoder over-read
+const STORED_BLOCK: u32 = 0xFFFF_FEF2;
+const DECODER_OVERREAD: usize = 0x10E;
 const MAX_BLOCKS: usize = 256;
 const LENGTH_BASE: &str =
     hex("00 01 02 03 04 05 06 07 08 0A 0C 0E 10 14 18 1C 20 28 30 38 40 50 60 70 80 A0 C0 E0");
@@ -86,8 +84,8 @@ const CALL_FILTER: &str = hex("EB 00 80 3E ?? 75 F3"); // jmp +0: marker filter
 const CALL_MARKER_OFFSET: usize = 4;
 const APLIB_DEPACKER: &str = hex("B2 80 8A 06 46 88 07 47 02 D2 75 05 8A 16 46 12 D2");
 const CALL_SIZE: usize = 5;
-const POSITION_FILTER_TAIL: usize = 6; // 1.x filter stops this short of the end
-const WIPED_RELOCATION: u16 = 0xFFFF; // applied entries wiped
+const LEGACY_FILTER_TAIL: usize = 6;
+const WIPED_RELOCATION: u16 = 0xFFFF;
 const REPEATED_PATTERN: Refusal = Refusal("stub_pattern_repeats");
 const TABLES_DISAGREE: Refusal = Refusal("block_tables_disagree");
 
@@ -140,7 +138,6 @@ struct Stub {
     index: usize,
     block_layout: BlockLayout,
     start: usize,
-    first_section: usize,
     entry: u32,
     import_rva: usize,
     relocations: StubRelocations,
@@ -155,11 +152,6 @@ enum Codec {
         call_marker: Option<u8>,
     },
     Aplib,
-}
-
-struct ThunkTable {
-    start: usize,
-    count: usize,
 }
 
 struct Block {
@@ -188,7 +180,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     let relocated = origin
         .linked_base()
         .is_some_and(|linked| linked != origin.base);
-    let on_disk = |rva: usize| file_u32_at_rva(file.filter(|_| relocated)?, model, rva); // only a moved image changes the field
+    let on_disk = |rva: usize| file_u32_at_rva(file.filter(|_| relocated)?, model, rva);
     let Some((_, stub)) = find_stub(image.bytes(), model, origin.base, &on_disk) else {
         let reason = "release_unsupported";
         return legacy_release(image.bytes(), model)
@@ -205,7 +197,7 @@ fn original_code(image: &PeImage<'_>, base: usize) -> Option<Vec<Range<usize>>> 
     let model = image.model();
     let stub = match find_stub(image.bytes(), model, base, &|_| None) {
         Some((index, _)) => index,
-        None => entered_stub(image.bytes(), model, base)?, // before the stub ran its own setup
+        None => entered_stub(image.bytes(), model, base)?,
     };
     (stub > 0).then_some(())?;
 
@@ -294,7 +286,7 @@ fn find_stub(
 
 fn starts_legacy_stub(bytes: &[u8], section: &SectionModel) -> bool {
     let start = section.virtual_address().as_usize();
-    pattern_at(bytes, start, LEGACY_STUB_START) // prologue restored at run time
+    pattern_at(bytes, start, LEGACY_STUB_START)
 }
 
 fn stub_in_section(
@@ -400,7 +392,6 @@ fn stub_in_section(
             BlockLayout::Short
         },
         start,
-        first_section,
         entry,
         import_rva,
         relocations,
@@ -566,7 +557,7 @@ fn restore(image: &PeImage<'_>, stub: &Stub, origin: &Origin<'_>) -> Step<Unpack
     match stub.block_layout {
         BlockLayout::Short => match flags_from_names(&mut restored, original_end) {
             Some(()) => report.inferred(Part::SectionFlags, "section_names"),
-            None => report.lost(Part::SectionFlags), // < 2.2
+            None => report.lost(Part::SectionFlags),
         },
         BlockLayout::Flagged if unflagged != 0 => {
             report.lost_with(Part::SectionFlags, "stub_keeps_none");
@@ -581,24 +572,10 @@ fn restore(image: &PeImage<'_>, stub: &Stub, origin: &Origin<'_>) -> Step<Unpack
     let listed = packed
         .as_mut()
         .and_then(|packed| imports_from_original(&mut restored, model, stub.import_rva, packed));
-    let imports = match listed {
-        Some(listed) => {
-            report.restored(Part::Imports);
-            Some(listed)
-        }
-        None => {
-            let scanned =
-                imports_by_iat_shape(&mut restored, model, stub, original_end, origin.base);
-            match &scanned {
-                Some(PackerImports::Listed(_)) => {
-                    report.inferred(Part::Imports, "iat_by_shape");
-                }
-                Some(_) => report.inferred(Part::Imports, "filled_iat"),
-                None => report.failed(Part::Imports),
-            }
-            scanned
-        }
-    };
+    match &listed {
+        Some(_) => report.restored(Part::Imports),
+        None => report.failed(Part::Imports),
+    }
 
     let relocations = match packed.as_mut() {
         Some(packed) => relocations_from_file(&mut restored, model, stub.relocations, packed),
@@ -606,23 +583,21 @@ fn restore(image: &PeImage<'_>, stub: &Stub, origin: &Origin<'_>) -> Step<Unpack
     };
     report.record(Part::Relocations, relocations);
 
-    let tls = restore_tls(&mut restored, model, origin.base, original_end, None);
-    report.record(Part::Tls, tls);
-
     let writable = origin.writable_sections(model);
-    recover_directories(
+    restore_program_tables(
         &mut restored,
         model,
         origin.base,
         original_end,
         &writable,
+        None,
         &mut report,
     );
 
     model.clear_directory(&mut restored, BOUND_IMPORT_DIRECTORY);
     model.clear_directory(&mut restored, RESERVED_DIRECTORY); // aspack puts a size in the reserved slot
 
-    Unpacked::restored(restored, report, imports)
+    Unpacked::restored(restored, report, listed)
 }
 
 impl<'a> PackedFile<'a> {
@@ -722,7 +697,7 @@ impl<'a> PackedFile<'a> {
 
         match self.codec {
             Codec::Lzx { call_marker, .. } => {
-                let source = self.raw(block.rva, size.checked_add(BLOCK_READ_SLACK)?)?;
+                let source = self.raw(block.rva, size.checked_add(DECODER_OVERREAD)?)?;
                 let mut decoded = decompress(source, size, &Tables::new(self.tables).ok()?).ok()?;
                 if block.filtered {
                     let marker = call_marker?;
@@ -741,12 +716,12 @@ impl<'a> PackedFile<'a> {
                 Some(decoded)
             }
             Codec::Aplib => {
-                let source = self.raw(block.rva, usize::MAX)?; // ends at marker
+                let source = self.raw(block.rva, usize::MAX)?;
                 let mut decoded =
                     aplib::decompress_exact(ByteTags::new(source), size, aplib::Variant::Original)
                         .ok()?;
                 if block.filtered {
-                    let end = decoded.len().saturating_sub(POSITION_FILTER_TAIL) + CALL_SIZE - 1;
+                    let end = decoded.len().saturating_sub(LEGACY_FILTER_TAIL) + CALL_SIZE - 1;
                     call_filter::undo(
                         &mut decoded,
                         end,
@@ -895,206 +870,6 @@ fn original_flags(bytes: &[u8], stub: &Stub, section: &SectionModel) -> Option<u
         .and_then(|(_, entry)| {
             read_u32(bytes, entry.checked_add(BLOCK_CHARACTERISTICS_OFFSET)?).ok()
         })
-}
-
-fn imports_by_iat_shape(
-    restored: &mut [u8],
-    model: &PeModel,
-    stub: &Stub,
-    original_end: usize,
-    base: usize,
-) -> Option<PackerImports> {
-    let program = stub.first_section..original_end;
-    let tables = thunk_tables(restored, stub.import_rva, base, program.start)?;
-    let (first, span) = table_span(&tables)?;
-    let lookups: Vec<_> = tables
-        .iter()
-        .map(|table| lookup_functions(restored, table, original_end))
-        .collect();
-    let named = lookups.iter().flatten().count();
-    if named != 0 && named != lookups.len() {
-        return None;
-    }
-
-    let listed = lookups.into_iter().collect::<Option<Vec<_>>>();
-    let iat = match listed {
-        Some(_) => find_iat(restored, &tables, base, &program)?,
-        None => tables
-            .iter()
-            .all(|table| slots_filled(restored, table.start, table.count, base, original_end))
-            .then_some(first)?, // borland: the lookup tables are the iat
-    };
-
-    model.clear_directory(restored, IMPORT_DIRECTORY);
-    model.set_directory(restored, IAT_DIRECTORY, iat, span)?;
-
-    let Some(listed) = listed else {
-        let (rva, size) = (u32::try_from(iat).ok()?, u32::try_from(span).ok()?);
-        return Some(PackerImports::FilledIat {
-            rva,
-            size,
-            names: NameHints::new(),
-        });
-    };
-
-    let modules = tables
-        .iter()
-        .zip(listed)
-        .map(|(table, functions)| {
-            let thunk = iat.checked_add(table.start.checked_sub(first)?)?;
-            Some(ModuleImports {
-                module: None,
-                first_thunk: u32::try_from(thunk).ok()?,
-                functions,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(PackerImports::Listed(modules))
-}
-
-fn lookup_functions(
-    bytes: &[u8],
-    table: &ThunkTable,
-    original_end: usize,
-) -> Option<Vec<ImportedFunction>> {
-    (0..table.count)
-        .map(|index| {
-            let entry = read_u32(
-                bytes,
-                table.start.checked_add(index.checked_mul(THUNK_SIZE)?)?,
-            )
-            .ok()?;
-
-            if entry & ORDINAL_FLAG != 0 {
-                return Some(ImportedFunction::Ordinal(entry as u16));
-            }
-
-            let name = (entry as usize).checked_add(HINT_SIZE)?;
-
-            if name >= original_end {
-                return None;
-            }
-
-            Some(ImportedFunction::Name(read_c_string(bytes, name)?.0))
-        })
-        .collect()
-}
-
-fn thunk_tables(
-    bytes: &[u8],
-    import_rva: usize,
-    base: usize,
-    first_section: usize,
-) -> Option<Vec<ThunkTable>> {
-    let mut tables = Vec::new();
-    for index in 0..MAX_IMPORT_DESCRIPTORS {
-        let descriptor = import_rva.checked_add(index.checked_mul(IMPORT_DESCRIPTOR_SIZE)?)?;
-        let lookup_end = read_u32(bytes, descriptor).ok()? as usize; // finished stub leaves the lookup end here
-
-        if lookup_end == 0 {
-            return (!tables.is_empty()).then_some(tables);
-        }
-
-        let end = lookup_end.checked_sub(base)?;
-        let floor = end
-            .saturating_sub(MAX_IMPORTS * THUNK_SIZE)
-            .max(first_section);
-        let mut start = end;
-        while read_u32(bytes, start.checked_sub(THUNK_SIZE)?).ok()? != 0 {
-            (start > floor).then_some(())?;
-            start = start.checked_sub(THUNK_SIZE)?;
-        }
-
-        tables.push(ThunkTable {
-            start,
-            count: end.checked_sub(start)? / THUNK_SIZE,
-        });
-    }
-
-    None
-}
-
-fn table_span(tables: &[ThunkTable]) -> Option<(usize, usize)> {
-    iat_span(
-        tables.iter().map(|table| (table.start, table.count)),
-        THUNK_SIZE,
-    )
-}
-
-fn slots_filled(bytes: &[u8], slots: usize, count: usize, base: usize, end: usize) -> bool {
-    let program = base..base.saturating_add(end);
-
-    (0..count).all(|index| {
-        read_u32(
-            bytes,
-            slots.saturating_add(index.saturating_mul(THUNK_SIZE)),
-        )
-        .is_ok_and(|value| resolved_import(value as usize, &program))
-    })
-}
-
-fn find_iat(
-    bytes: &[u8],
-    tables: &[ThunkTable],
-    base: usize,
-    program: &Range<usize>,
-) -> Option<usize> {
-    let (first, span) = table_span(tables)?;
-
-    let matches = |candidate: usize| {
-        tables.iter().all(|table| {
-            let slots = candidate.saturating_add(table.start - first);
-            let terminator = slots.saturating_add(table.count.saturating_mul(THUNK_SIZE));
-
-            read_u32(bytes, terminator).is_ok_and(|value| value == 0)
-                && slots_filled(bytes, slots, table.count, base, program.end)
-        })
-    };
-
-    let candidates = (program.start..program.end.saturating_sub(span))
-        .step_by(THUNK_SIZE)
-        .filter(|candidate| *candidate != first && matches(*candidate))
-        .collect::<Vec<_>>();
-    if let [only] = candidates.as_slice() {
-        return Some(*only);
-    }
-
-    most_referenced(bytes, &candidates, span, base, program)
-}
-
-fn most_referenced(
-    bytes: &[u8],
-    candidates: &[usize],
-    span: usize,
-    base: usize,
-    program: &Range<usize>,
-) -> Option<usize> {
-    let mut owners = HashMap::new();
-    for (index, candidate) in candidates.iter().enumerate() {
-        for slot in (*candidate..candidate.saturating_add(span)).step_by(THUNK_SIZE) {
-            owners.insert(base.saturating_add(slot), index);
-        }
-    }
-
-    let mut references = vec![0usize; candidates.len()];
-    let code = bytes.get(program.start..program.end.min(bytes.len()))?;
-
-    for window in code.windows(THUNK_SIZE) {
-        let address = u32::from_le_bytes([window[0], window[1], window[2], window[3]]) as usize;
-
-        if let Some(index) = owners.get(&address) {
-            references[*index] += 1;
-        }
-    }
-
-    let best = references
-        .iter()
-        .copied()
-        .max()
-        .filter(|count| *count > 0)?;
-    let mut winners = (0..references.len()).filter(|index| references[*index] == best);
-    let winner = winners.next()?;
-    winners.next().is_none().then(|| candidates[winner])
 }
 
 fn restore_relocations(

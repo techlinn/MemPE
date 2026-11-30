@@ -16,7 +16,7 @@ pub(crate) const MACHINE_I386: u16 = 0x014C;
 pub(crate) const MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_FILE_DLL: u16 = 0x2000;
 const MAX_SALVAGE_SCAN: usize = 1024 * 1024;
-const NT_HEADER_ALIGNMENT: usize = 4; // loader wants dword aligned
+const NT_HEADER_ALIGNMENT: usize = 4;
 const MIN_STANDARD_FILE_ALIGNMENT: u32 = 0x200;
 const MAX_FILE_ALIGNMENT: u32 = 0x1_0000;
 pub(crate) const MIN_STANDARD_SECTION_ALIGNMENT: u32 = 0x1000;
@@ -73,7 +73,7 @@ pub(crate) fn map_disk_image(file: &[u8], end: usize) -> Option<Vec<u8>> {
         let raw = file.get(start..start.checked_add(length)?)?;
 
         let Some(room) = image.get_mut(section.virtual_address().as_usize()..) else {
-            continue; // starts past the requested end
+            continue;
         };
 
         let kept = raw.len().min(room.len());
@@ -111,7 +111,7 @@ struct FileHeader {
 struct OptionalShape {
     kind: PeKind,
     image_base_relative: usize,
-    directory_relative: usize, // also the least optional header a loader takes
+    directory_relative: usize,
 }
 
 fn parse_candidate(bytes: &[u8], nt_offset: usize, source: HeaderSource) -> AppResult<PeModel> {
@@ -243,7 +243,6 @@ fn read_declared_image_size(
                 "declared image size {declared} does not fit the captured memory"
             )))
         }
-        // not captured yet, only promised
         HeaderSource::Disk if declared > MAX_IMAGE_SIZE => Err(AppError::new(format!(
             "declared image size {declared} is outside the safety limit"
         ))),
@@ -382,7 +381,6 @@ fn require_headers_before_sections(
     let first_section = first_section_rva(sections).unwrap_or(usize::MAX);
 
     if table_end > first_section {
-        // embedded pe, not ours
         return Err(AppError::new(
             "salvaged headers lie inside their own section data",
         ));

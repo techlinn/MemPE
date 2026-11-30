@@ -7,7 +7,7 @@ const ALIGNED_SYMBOLS: usize = 8;
 const ALL_SYMBOLS: usize = MAIN_SYMBOLS + LENGTH_SYMBOLS + ALIGNED_SYMBOLS;
 const PRETREE_SYMBOLS: usize = 19;
 const PRETREE_BITS: u32 = 4;
-const NEW_TABLES: u16 = 720; // new code lengths follow
+const NEW_TABLES: u16 = 720;
 const LITERALS: u16 = 256;
 const MATCH_LENGTH_BITS: u16 = 3;
 const LONG_MATCH: u16 = 7;
@@ -15,7 +15,7 @@ const MIN_MATCH: usize = 2;
 const OFFSET_SLOTS: usize = 58;
 const REPEATED_OFFSETS: usize = 3;
 const ALIGNED_BITS: u32 = 3;
-const DEFAULT_ALIGNED_LENGTH: u8 = 3; // all 3: aligned tree off
+const DEFAULT_ALIGNED_LENGTH: u8 = 3;
 const MAX_CODE_LENGTH: usize = 15;
 const CODE_LENGTHS: usize = MAX_CODE_LENGTH + 1;
 const WINDOW_BITS: u32 = 24;
@@ -32,7 +32,7 @@ pub(crate) struct Tables<'a> {
 }
 
 impl<'a> Tables<'a> {
-    pub(crate) const SIZE: usize = LENGTH_SYMBOLS * 2 + OFFSET_SLOTS; // length bases, length bits, offset bits
+    pub(crate) const SIZE: usize = LENGTH_SYMBOLS * 2 + OFFSET_SLOTS;
 
     pub(crate) fn new(bytes: &'a [u8]) -> Decoded<Self> {
         let bytes = bytes.get(..Self::SIZE).ok_or(DecodeError::Truncated)?;
@@ -146,7 +146,7 @@ impl Huffman {
         }
 
         match total <= 1 << WINDOW_BITS {
-            true => Ok(tree), // empty or one symbol leave codes unused
+            true => Ok(tree),
             false => Err(DecodeError::Corrupt),
         }
     }

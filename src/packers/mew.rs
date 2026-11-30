@@ -30,7 +30,7 @@ const NAME: PackerId = PackerId::Mew;
 const STUB_11: &str = hex("BE ?? ?? ?? ?? 8B DE AD AD 50 AD 97 B2 80");
 const STUB_10: &str = hex("BE ?? ?? ?? ?? AC 91 AD 95 AD 92 AD 51 56 87 F2 97 FC B2 80 33 DB");
 const STUB_5: &str = hex("BE ?? ?? ?? ?? AD 91 AD 93 53 AD 96 56 5F AC C0 C0 ?? 04 ?? C0 C8 ?? AA");
-const MAX_STUB_STEPS: usize = 64; // stock loop is the fifth instruction after the load
+const MAX_STUB_STEPS: usize = 64;
 const DECRYPT_5: &str = hex("AC C0 C0 ?? 04 ?? C0 C8 ?? AA"); // lodsb, rol, add, ror, stosb
 const MODIFIED_11: &str = "11 SE (modified stub)";
 const MODIFIED_10: &str = "10 (modified stub)";
@@ -53,7 +53,7 @@ const LZMA_PROPERTIES: lzma::Properties = lzma::Properties {
     literal_position: 0,
     position: 2,
 };
-const NAME_ENTRY: u8 = 0x80; // high bit: name
+const NAME_ENTRY: u8 = 0x80;
 const NEXT_MODULE: u32 = u32::MAX;
 const BACKWARD_ORDINAL: u8 = 1;
 const BACKWARD_END: u8 = 2;
@@ -144,7 +144,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     let (version, decoded) = match consensus_decoding(image, origin, decode_all) {
         Ok(found) => found,
         Err(Undecided::Failed(why)) => {
-            return stock.and_then(|_| refused(NAME, label, why.describe())); // no stock stub: may be chance
+            return stock.and_then(|_| refused(NAME, label, why.describe()));
         }
         Err(why) => return refused(NAME, label, why.describe()),
     };
@@ -175,7 +175,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         .iter()
         .filter(|written| resource_start.is_none_or(|resources| written.start < resources))
         .map(|written| written.start)
-        .chain(iat_page) // lzma: whole image in one block
+        .chain(iat_page)
         .chain(resource_start)
         .collect();
 
@@ -251,7 +251,7 @@ fn find_candidates(packed: &Packed<'_>) -> Vec<Candidate> {
     }
 
     stock.extend(modified);
-    stock.truncate(MAX_CANDIDATES + 1); // one over: the caller refuses
+    stock.truncate(MAX_CANDIDATES + 1);
     stock
 }
 
@@ -569,7 +569,6 @@ fn backward_imports(image: &[u8], table: usize, base: usize) -> Option<ListedImp
     None
 }
 
-// modified stubs move the loop into a cave
 fn stub_keys(bytes: &[u8], load_at: usize) -> Option<[u8; 3]> {
     let decryptor = next_decrypt_loop(bytes, load_at)?;
 
@@ -595,7 +594,7 @@ fn next_decrypt_loop(bytes: &[u8], load_at: usize) -> Option<usize> {
             FlowControl::UnconditionalBranch if instruction.op0_kind() != OpKind::FarBranch32 => {
                 usize::try_from(instruction.near_branch_target()).ok()?
             }
-            _ => return None, // anything else leaves the straight path the stub takes
+            _ => return None,
         };
     }
 
@@ -681,7 +680,7 @@ fn restore_encrypted(
             Some(code) => code.to_vec(),
             None => in_memory.iter().map(|byte| decrypt(*byte)).collect(),
         };
-        restored[range.clone()].copy_from_slice(&code); // a copy of the bytes in_memory came from
+        restored[range.clone()].copy_from_slice(&code);
 
         match from_file {
             Some(_) => report.restored_with(Part::Code, "packed_file"),
@@ -714,7 +713,6 @@ fn restore_encrypted(
     Unpacked::restored(restored, report, imports)
 }
 
-// unencrypted code and data are mostly zero bytes
 fn stub_decrypted(section: &[u8], decrypt: impl Fn(u8) -> u8) -> Option<bool> {
     let mut counts = [0usize; 256];
     for byte in section {
@@ -738,7 +736,7 @@ fn loader_ran(memory: &[u8], model: &PeModel) -> bool {
             read_u32(memory, descriptor.checked_add(IMPORT_IAT_OFFSET)?).ok()
         })
         .and_then(|iat| read_u32(memory, iat as usize).ok())
-        .is_none_or(|slot| slot >= model.image_size) // loader-bound lookup entries
+        .is_none_or(|slot| slot >= model.image_size)
 }
 
 fn find_encrypted<'a>(

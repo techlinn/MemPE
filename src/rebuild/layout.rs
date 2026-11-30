@@ -38,7 +38,6 @@ pub(super) fn rva_to_file(
     })
 }
 
-// a section's bytes run until the next section that maps any
 pub(super) fn sections_by_rva(model: &PeModel) -> Vec<(&SectionModel, Option<usize>)> {
     let mut sections = model.sections.iter().collect::<Vec<_>>();
     sections.sort_unstable_by_key(|section| section.virtual_address());
@@ -131,7 +130,7 @@ pub(super) fn header_size(
     let first_section = first_section_rva(&model.sections).unwrap_or(usize::MAX);
 
     if model.is_low_alignment() {
-        return Ok(first_section.min(memory.len()).max(section_table_end)); // low alignment: offset == rva
+        return Ok(first_section.min(memory.len()).max(section_table_end));
     }
 
     let declared = read_u32(memory, model.size_of_headers_offset).map_or(0, |size| size as usize);
@@ -145,7 +144,7 @@ pub(super) fn header_size(
         return Ok(minimum);
     }
 
-    let next_header_end = section_table_end.saturating_add(SECTION_HEADER_SIZE); // the .mempe header
+    let next_header_end = section_table_end.saturating_add(SECTION_HEADER_SIZE);
     let with_room = align_up(used.max(next_header_end), alignment)?;
 
     Ok(if with_room <= first_section {
@@ -178,7 +177,7 @@ pub(super) fn layout_sections<'a>(
         let source_end = source_offset.saturating_add(source_length);
         let holds_import_table = import_tables
             .iter()
-            .any(|table| table.start < source_end && table.end > source_offset); // empty iat slots need file data
+            .any(|table| table.start < source_end && table.end > source_offset);
         let empty = !low_alignment
             && section_is_zero(memory, source_offset, source_length)
             && !holds_import_table;
@@ -210,7 +209,7 @@ pub(super) fn layout_sections<'a>(
 
 pub(super) fn directory_ranges(model: &PeModel, memory: &[u8]) -> Vec<Range<usize>> {
     (0..model.directory_count)
-        .filter(|index| *index != SECURITY_DIRECTORY) // a file offset, not an rva
+        .filter(|index| *index != SECURITY_DIRECTORY)
         .filter_map(|index| model.directory(memory, index))
         .map(|directory| directory.range())
         .collect()

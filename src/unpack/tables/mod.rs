@@ -16,7 +16,7 @@ pub(crate) use debug_directory::{
 };
 pub(crate) use exception_directory::{
     keep_unwind_within, point_at_kept_exception_table, restore_exception_directory,
-    restore_kept_exception_table,
+    restore_kept_exception_table, runtime_functions,
 };
 pub(crate) use exports::{
     export_forwarders, exports_intact, linked_export_directory, linker_export_layout,
@@ -24,7 +24,7 @@ pub(crate) use exports::{
 };
 pub(crate) use icons::repair_icon_groups;
 pub(crate) use imports::{
-    ORDINAL_FLAG, OriginalBytes, THUNK_SIZE, apply_listed_imports, iat_filled, iat_span, iat_start,
+    OriginalBytes, THUNK_SIZE, apply_listed_imports, iat_filled, iat_span, iat_start,
     imports_from_original, listed_imports,
 };
 pub(crate) use lost_directories::{
@@ -51,14 +51,17 @@ pub(crate) use sections::{
 };
 pub(crate) use tls::{restore_tls, tls_callbacks};
 
+use std::ops::Range;
+
 use crate::pe::bytes::{read_ascii, read_u32};
 use crate::pe::{MAX_NAME_LENGTH, PeModel};
+use crate::unpack::{PackerReport, Part};
 
 pub(crate) const SCAN_STEP: usize = 4;
 
 pub(crate) enum Restoration {
     Restored,
-    Inferred(&'static str), // by search or a layout assumption
+    Inferred(&'static str),
     Absent,
     Failed,
     Lost,
@@ -167,4 +170,19 @@ pub(crate) fn read_c_string(bytes: &[u8], at: usize) -> Option<(String, usize)> 
     let text = read_ascii(bytes, at, MAX_NAME_LENGTH)?;
     let next = at.saturating_add(text.len()).saturating_add(1);
     Some((text.to_owned(), next))
+}
+
+pub(crate) fn restore_program_tables(
+    restored: &mut [u8],
+    model: &PeModel,
+    base: usize,
+    end: usize,
+    writable: &[Range<usize>],
+    linker_place: Option<usize>,
+    report: &mut PackerReport,
+) {
+    let tls = restore_tls(restored, model, base, end, linker_place);
+    report.record(Part::Tls, tls);
+
+    recover_directories(restored, model, base, end, writable, report);
 }

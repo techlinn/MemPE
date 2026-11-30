@@ -15,8 +15,8 @@ pub(super) const EXPORT_RVA_OFFSETS: [usize; 4] = [
     EXPORT_NAMES_OFFSET,
     EXPORT_ORDINALS_OFFSET,
 ];
-const MIN_AGREEING_FORWARDERS: usize = 2; // one always agrees with itself
-const EXPORT_FLAGS_END: usize = EXPORT_NAME_OFFSET; // characteristics, time stamp, version
+const MIN_AGREEING_FORWARDERS: usize = 2;
+const EXPORT_FLAGS_END: usize = EXPORT_NAME_OFFSET;
 const EXPORT_BASE_AND_COUNTS: Range<usize> = EXPORT_ORDINAL_BASE_OFFSET..EXPORT_FUNCTIONS_OFFSET;
 
 pub(crate) fn exports_intact(bytes: &[u8], start: usize) -> bool {
@@ -140,7 +140,6 @@ pub(crate) fn linked_export_directory(
         .collect();
     let linked = start..export_extent(bytes, start, &forwarders)?;
 
-    // the loader reads these as forwarders
     let read_alike = functions
         .iter()
         .zip(&copied_functions)
@@ -198,7 +197,7 @@ pub(crate) fn linker_export_layout(
     let functions = export_functions(bytes, copy)?;
     let module = export_module(bytes, copy)?;
 
-    let exported: Vec<_> = named_exports(bytes, copy)? // name, its function index, its forwarder
+    let exported: Vec<_> = named_exports(bytes, copy)?
         .into_iter()
         .map(|(name, function)| {
             let forwarder = functions
@@ -308,7 +307,7 @@ pub(crate) fn linker_export_start(bytes: &[u8], copy: usize) -> Option<usize> {
         )?
         .checked_add(EXPORT_DIRECTORY_SIZE)?;
 
-    field(EXPORT_NAME_OFFSET)?.checked_sub(tables) // module name follows them
+    field(EXPORT_NAME_OFFSET)?.checked_sub(tables)
 }
 
 pub(crate) fn moved_export_directory(

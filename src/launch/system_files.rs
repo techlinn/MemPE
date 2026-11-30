@@ -9,7 +9,6 @@ use crate::{AppError, AppResult};
 
 const KERNEL32: &str = "kernel32.dll";
 
-// device paths, as mapped files are named
 pub(super) struct SystemFolders {
     native: String,
     wow64: String,

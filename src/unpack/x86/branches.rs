@@ -32,7 +32,6 @@ thread_local! {
     static DECODED: RefCell<Vec<Option<Decoded>>> = const { RefCell::new(Vec::new()) };
 }
 
-// keyed on the bytes too, patched code decodes fresh
 pub(crate) fn decode_one(bits: u32, code: &[u8], at: u64) -> Option<Instruction> {
     let length = code.len().min(MAX_INSTRUCTION);
     let mut window = [0u8; MAX_INSTRUCTION];
@@ -100,7 +99,6 @@ pub(crate) fn fixed_address(insn: &Instruction) -> Option<u64> {
     fixed.then(|| insn.memory_displacement64())
 }
 
-// 32-bit code sign-extends from bit 31
 pub(crate) fn signed(value: u64, bits: u32) -> i64 {
     match bits {
         64 => value as i64,
@@ -122,7 +120,6 @@ pub(crate) fn is_immediate(kind: OpKind) -> bool {
     )
 }
 
-// every e8/e9 byte, mid-instruction ones too: packers patch over operands
 pub(crate) fn rel32_sites<'a>(
     bytes: &'a [u8],
     code: &'a [Range<usize>],
@@ -145,7 +142,7 @@ pub(crate) fn rel32_target(bytes: &[u8], at: usize) -> Option<usize> {
 pub(crate) fn relative(bytes: &[u8], operand: usize, next: usize) -> Option<usize> {
     let field = bytes.get(operand..operand.checked_add(4)?)?;
     let displacement = i32::from_le_bytes(field.try_into().ok()?);
-    next.checked_add_signed(displacement as isize) // from the instruction's end
+    next.checked_add_signed(displacement as isize)
 }
 
 pub(crate) fn set_rel32_target(bytes: &mut [u8], at: usize, target: usize) -> Option<()> {
@@ -157,7 +154,7 @@ pub(crate) fn set_rel32_target(bytes: &mut [u8], at: usize, target: usize) -> Op
 }
 
 pub(crate) struct Branch {
-    pub(crate) site: usize, // offsets, not addresses
+    pub(crate) site: usize,
     pub(crate) target: usize,
     pub(crate) call: bool,
 }
@@ -178,7 +175,7 @@ pub(crate) fn direct_branches(
         let mut decoder = Decoder::with_ip(bits, bytes, start, DecoderOptions::NONE);
 
         while decoder.can_decode() {
-            let insn = decoder.decode(); // in order, e8 inside operands
+            let insn = decoder.decode();
             let call = insn.flow_control() == FlowControl::Call;
             let jump = insn.flow_control() == FlowControl::UnconditionalBranch;
             if !(call || jump) || !is_near_immediate(&insn) {

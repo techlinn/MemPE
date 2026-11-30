@@ -1,7 +1,9 @@
 use super::{SectionLayout, rva_to_file};
 use crate::pe::bytes::read_u32;
 use crate::pe::{CLR_DIRECTORY, EXCEPTION_DIRECTORY, FUNCTION_END_OFFSET, PeKind, PeModel, Rva};
-use crate::pe::{RUNTIME_FUNCTION_SIZE, UNWIND_CHAINED, UNWIND_INFO_OFFSET, UNWIND_VERSION_MASK};
+use crate::pe::{
+    RUNTIME_FUNCTION_INDIRECT, RUNTIME_FUNCTION_SIZE, UNWIND_INFO_OFFSET, UNWIND_VERSION_MASK,
+};
 use crate::{AppError, AppResult};
 
 const UNWIND_VERSIONS: [u8; 2] = [1, 2];
@@ -184,11 +186,13 @@ pub(super) fn runtime_function_is_valid(
         return false;
     }
 
-    let Some(unwind_offset) = rva_to_file(unwind & !UNWIND_CHAINED, layouts, header_size) else {
+    let Some(unwind_offset) =
+        rva_to_file(unwind & !RUNTIME_FUNCTION_INDIRECT, layouts, header_size)
+    else {
         return false;
     };
 
-    if unwind & UNWIND_CHAINED != 0 {
+    if unwind & RUNTIME_FUNCTION_INDIRECT != 0 {
         let target = output.get(unwind_offset..unwind_offset.saturating_add(RUNTIME_FUNCTION_SIZE));
         return target.is_some_and(|other| {
             read_u32(other, 0).ok() < read_u32(other, FUNCTION_END_OFFSET).ok()

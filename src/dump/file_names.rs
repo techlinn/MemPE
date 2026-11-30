@@ -43,7 +43,7 @@ pub(super) fn with_suffix(name: &str, tag: &str) -> String {
 fn with_extension(name: &str, extension: &str) -> String {
     let mut path = PathBuf::from(name);
     if path.extension().is_none() {
-        path.set_extension(extension); // .pyd, .ocx, .cpl, .mui keep theirs
+        path.set_extension(extension);
     }
     path.file_name()
         .and_then(|value| value.to_str())

@@ -3,14 +3,14 @@ use super::{copy_match, output_buffer};
 
 const FLAG_BITS: usize = 8;
 const FLAG_MATCH: u32 = 0x80;
-const SHORT_WINDOW: usize = 0x881; // short distance encoding below this
-const RAW_RUN: u32 = 0x10110; // raw run marker
+const SHORT_WINDOW: usize = 0x881;
+const RAW_RUN: u32 = 0x10110;
 const RAW_CHUNK: usize = 4;
 
 struct Nibbles<'a> {
     data: &'a [u8],
     at: usize,
-    half: usize, // 1: half a byte into data[at]
+    half: usize,
 }
 
 impl Nibbles<'_> {

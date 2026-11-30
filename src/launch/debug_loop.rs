@@ -11,8 +11,8 @@ use windows::Win32::System::Diagnostics::Debug::{
 };
 
 use super::execute_trap::HoleWrite;
+use super::packer_windows::PackerWindows;
 use super::spawn::ChildProcess;
-use super::splash_screen::Splash;
 use super::stop_point::{Detour, Hit, Image};
 use super::stop_point::{Reached, Stop};
 use super::syscall_hooks::Hook;
@@ -43,8 +43,8 @@ pub(super) struct Debuggee<'a> {
     calls: HashMap<u32, [u64; 4]>,
     detour: Option<Detour>,
     entry_stub_opened: bool,
-    crash: Option<(NTSTATUS, usize)>, // the code, its first parameter
-    splash: Splash,
+    crash: Option<(NTSTATUS, usize)>,
+    windows: PackerWindows,
 }
 
 impl<'a> Debuggee<'a> {
@@ -64,7 +64,7 @@ impl<'a> Debuggee<'a> {
             detour: None,
             entry_stub_opened: false,
             crash: None,
-            splash: Splash::new(child.pid),
+            windows: PackerWindows::new(child.pid),
         }
     }
 
@@ -81,7 +81,7 @@ impl<'a> Debuggee<'a> {
                 stop,
                 span: image.span,
                 basis: image.basis,
-                splash_clicked: self.splash.clicked,
+                windows_answered: self.windows.count(),
             });
         }
 
@@ -107,12 +107,12 @@ impl<'a> Debuggee<'a> {
 
         match event.dwDebugEventCode {
             CREATE_PROCESS_DEBUG_EVENT => {
-                let info = unsafe { event.u.CreateProcessInfo }; // SAFETY: the event code picked this union member
+                let info = unsafe { event.u.CreateProcessInfo };
                 close(info.hFile);
 
                 if self.library.is_none() {
                     let image = prepare(self.process(), info.lpBaseOfImage as usize, false)?;
-                    self.image = Some(image); // a dll is trapped at LOAD_DLL
+                    self.image = Some(image);
                 }
 
                 let teb = info.lpThreadLocalBase as usize;
@@ -120,7 +120,7 @@ impl<'a> Debuggee<'a> {
                 hide_debugger::drop_compatibility_shims(self.process(), teb, self.kind)?;
             }
             LOAD_DLL_DEBUG_EVENT => {
-                let info = unsafe { event.u.LoadDll }; // SAFETY: the event code picked this union member
+                let info = unsafe { event.u.LoadDll };
                 let base = info.lpBaseOfDll as usize;
                 let library = self.image.is_none() && self.is_hosted_dll(info.hFile, base);
                 close(info.hFile);
@@ -133,11 +133,11 @@ impl<'a> Debuggee<'a> {
                 }
             }
             EXIT_PROCESS_DEBUG_EVENT => {
-                let code = unsafe { event.u.ExitProcess }.dwExitCode; // SAFETY: the event code picked this union member
+                let code = unsafe { event.u.ExitProcess }.dwExitCode;
                 return Err(self.ended(code));
             }
             EXCEPTION_DEBUG_EVENT => {
-                let info = unsafe { event.u.Exception }; // SAFETY: the event code picked this union member
+                let info = unsafe { event.u.Exception };
                 return self.exception(event.dwThreadId, &info);
             }
             _ => {}
@@ -237,7 +237,7 @@ impl<'a> Debuggee<'a> {
         }
 
         if entering {
-            registers.set_result(0); // success without the kernel
+            registers.set_result(0);
         } else if let Some(arguments) = self.calls.remove(&thread_id) {
             let narrow = self.kind == PeKind::Pe32;
             hide_debugger::after(self.process(), hook.api, arguments, &mut registers, narrow)?;
@@ -349,7 +349,7 @@ impl Policy for Debuggee<'_> {
 
     fn on_quiet(&mut self) {
         self.arm();
-        self.splash.poke();
+        self.windows.answer();
     }
 }
 
@@ -368,7 +368,7 @@ fn detour_fixer(process: HANDLE, image: &mut Image, fixer: usize) -> Option<Deto
     let entry = relative(&code, operand, after)?;
     image.trap.covers(entry).then_some(())?;
 
-    let headers = (image.span.start as isize - after as isize) as i32; // headers never execute
+    let headers = (image.span.start as isize - after as isize) as i32;
     remote_memory::patch_code(process, fixer + operand, &headers.to_le_bytes()).ok()?;
     image.trap.open(
         process,

@@ -11,18 +11,33 @@ use std::ops::Range;
 pub(crate) use self::code_references::code_referenced_slots;
 use self::code_references::{
     Addressed, CodeReferences, Reference, find_code_references, recover_referenced_imports,
+    slots_used_in,
 };
 use self::delay_imports::scan_delay_imports;
-use self::descriptors::{read_descriptors, rescan_rejected, scan_for_orphaned_descriptors};
+use self::descriptors::{
+    read_descriptors, rescan_rejected, scan_for_orphaned_descriptors, used_by_program,
+};
 use self::iat_scan::{ImportScan, append_groups, scan_import_range, scan_trusted_ranges};
 use self::module_lookup::add_packed_module;
 use self::resolve_slot::{Unresolved, resolve_value};
 use crate::pe::bytes;
 use crate::pe::exports::{ExportIndex, ExportSymbol, embedded_module_name};
 use crate::pe::import_list::{ModuleImports, NameHint, NameHints};
-use crate::pe::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE, PeImage, PeKind, SectionModel};
-use crate::pe::{MAX_IMPORT_DESCRIPTORS, MAX_IMPORTS, MAX_NAME_LENGTH};
+use crate::pe::{
+    DELAY_ATTRIBUTES_OFFSET, DELAY_ATTRIBUTES_RVA_BASED, DELAY_DESCRIPTOR_SIZE, DELAY_IAT_OFFSET,
+    DELAY_IMPORT_DIRECTORY, IMPORT_DESCRIPTOR_SIZE, IMPORT_IAT_OFFSET, MAX_IMPORT_DESCRIPTORS,
+    MAX_IMPORTS, MAX_NAME_LENGTH,
+};
+use crate::pe::{
+    HINT_SIZE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE, PeImage, PeKind, SectionModel,
+};
+use crate::unpack::tables::pogo_parts;
 use crate::unpack::x86::compiler_entry::{MSVC_STARTUP_IMPORTS, msvc_startup_slots};
+
+const LINKER_IAT: &[u8] = b".idata$5";
+const LINKER_LOOKUP: &[u8] = b".idata$4";
+const LINKER_DELAY_IAT: &[u8] = b".didat$5";
+const RUNTIME_POINTERS: &[u8] = b".fptable"; // the msvc crt fills it from GetProcAddress
 
 pub(crate) struct ImportEntry {
     pub(crate) name: Option<String>,
@@ -83,9 +98,10 @@ counters!(ImportCounts {
     tied_module_runs,
     runtime_lookup_slots,
     packer_slots_skipped,
+    non_import_slots,
     skipped_delay_descriptors,
     rival_import_tables,
-    table_located_by_scan, // flags count images, 0 or 1 per plan
+    table_located_by_scan,
     descriptor_scan_truncated,
     code_scan_truncated,
     unreliable_section_flags,
@@ -111,6 +127,12 @@ pub(crate) struct ImportPlan {
     stored_slots: BTreeSet<u32>,
     stores_unseen: bool,
     packer_ranges: Vec<Range<usize>>,
+    stub: Option<Range<usize>>,
+    loader_slots: BTreeSet<u32>,
+    linker_iat: Vec<Range<usize>>,
+    linker_lookup: Option<usize>,
+    linker_delay_iat: Vec<Range<usize>>,
+    runtime_pointers: Vec<Range<usize>>,
 }
 
 impl ImportPlan {
@@ -122,7 +144,22 @@ impl ImportPlan {
     }
 
     fn stores_to(&self, slot: u32) -> bool {
-        self.stored_slots.contains(&slot) // the loader alone writes a linker import slot
+        self.stored_slots.contains(&slot)
+    }
+
+    fn stub_owns(&self, at: usize) -> bool {
+        self.stub.as_ref().is_some_and(|stub| stub.contains(&at))
+    }
+
+    fn not_an_import(&self, slot: u32) -> bool {
+        let at = slot as usize;
+        let inside = |ranges: &[Range<usize>]| ranges.iter().any(|range| range.contains(&at));
+
+        inside(&self.runtime_pointers)
+            || self.loader_slots.contains(&slot)
+            || (!self.linker_iat.is_empty()
+                && !inside(&self.linker_iat)
+                && !inside(&self.linker_delay_iat))
     }
 
     fn packer_owns(&self, slot: u32) -> bool {
@@ -137,10 +174,33 @@ pub(crate) fn build_plan(
     observed_base: usize,
     exports: &ExportIndex,
     packer: &[Range<usize>],
+    stub: Option<Range<usize>>,
+    started: Option<usize>,
 ) -> ImportPlan {
-    let (mut plan, referenced) = start_plan(image, observed_base, packer);
+    let (mut plan, referenced) = start_plan(image, observed_base, packer, stub.as_ref());
+    plan.stub = stub;
 
-    let declared = read_descriptors(image, exports);
+    if started.is_some() {
+        plan.startup_hints = startup_hints(image, observed_base, started);
+    }
+    linker_tables(image, observed_base, exports, &mut plan);
+
+    let mut declared = read_descriptors(image, exports, plan.stub.as_slice());
+    plan.loader_slots.append(&mut declared.stub_slots);
+    let seen_whole = plan.counts.code_scan_truncated == 0 && !referenced.is_empty();
+    if let Some(stub) = plan.stub.clone().filter(|_| seen_whole) {
+        let width = image.model().kind.pointer_width();
+        let stub_uses = slots_used_in(image, observed_base, &stub);
+        declared = used_by_program(
+            image.bytes(),
+            declared,
+            &referenced,
+            &stub_uses,
+            width,
+            &mut plan,
+        );
+    }
+
     let rejected = declared.rejected;
     let existing = Some(declared.kept)
         .filter(|kept| !kept.is_empty())
@@ -164,6 +224,7 @@ pub(crate) fn build_plan(
 
     scan_delay_imports(image, observed_base, exports, &referenced, &mut plan);
     recover_referenced_imports(image, observed_base, exports, &referenced, &mut plan);
+    name_by_linker_lookup(image, exports, &mut plan);
     finish_plan(&mut plan, image.model().kind.pointer_width());
     plan
 }
@@ -175,7 +236,7 @@ pub(crate) fn build_restored_plan(
     modules: Option<&[ModuleImports]>,
     packer: &[Range<usize>],
 ) -> ImportPlan {
-    let (mut plan, referenced) = start_plan(image, observed_base, packer);
+    let (mut plan, referenced) = start_plan(image, observed_base, packer, None);
     plan.keep_iat_directory = true;
 
     match modules {
@@ -192,7 +253,7 @@ pub(crate) fn build_restored_plan(
             }
         }
         None => {
-            let declared = read_descriptors(image, exports);
+            let declared = read_descriptors(image, exports, &[]);
             plan.existing = declared.kept;
             plan.rejected_descriptors = declared.rejected.len();
             let rejected = &declared.rejected;
@@ -220,7 +281,7 @@ pub(crate) fn build_iat_plan(
     names: &NameHints,
     packer: &[Range<usize>],
 ) -> ImportPlan {
-    let (mut plan, mut referenced) = start_plan(image, observed_base, packer);
+    let (mut plan, mut referenced) = start_plan(image, observed_base, packer, None);
     plan.keep_iat_directory = true;
     plan.name_hints = names.clone();
 
@@ -304,8 +365,11 @@ fn start_plan(
     image: &PeImage<'_>,
     observed_base: usize,
     packer: &[Range<usize>],
+    stub: Option<&Range<usize>>,
 ) -> (ImportPlan, BTreeMap<u32, Reference>) {
-    let references = find_code_references(image, observed_base, packer);
+    let mut not_program = packer.to_vec();
+    not_program.extend(stub.cloned());
+    let references = find_code_references(image, observed_base, &not_program);
     let mut owned = references.stored.clone();
     owned.extend(program_arrays(image, &references));
 
@@ -314,7 +378,7 @@ fn start_plan(
         stored_slots: owned,
         stores_unseen: references.stores_unseen,
         packer_ranges: packer.to_vec(),
-        startup_hints: startup_hints(image, observed_base),
+        startup_hints: startup_hints(image, observed_base, None),
         ..ImportPlan::default()
     };
 
@@ -325,16 +389,162 @@ fn start_plan(
     (plan, references.slots)
 }
 
+fn linker_tables(
+    image: &PeImage<'_>,
+    observed_base: usize,
+    exports: &ExportIndex,
+    plan: &mut ImportPlan,
+) {
+    let bytes = image.bytes();
+    let Some(parts) = pogo_parts(bytes, image.model(), bytes.len()) else {
+        return;
+    };
+
+    let named = |name: &[u8]| -> Vec<Range<usize>> {
+        parts
+            .iter()
+            .filter(|part| part.name == name)
+            .filter_map(|part| Some(part.rva..part.rva.checked_add(part.size)?))
+            .collect()
+    };
+    let width = image.model().kind.pointer_width();
+    let iat = named(LINKER_IAT);
+    let delay_iat = named(LINKER_DELAY_IAT);
+
+    let trusted = !iat.is_empty()
+        && iat
+            .iter()
+            .all(|range| resolved_iat_shape(bytes, observed_base, exports, range, width))
+        && delay_tables_inside(image, &delay_iat);
+    if !trusted {
+        return;
+    }
+
+    plan.linker_lookup = parallel_lookup(bytes, &iat, &named(LINKER_LOOKUP), width);
+    plan.linker_iat = iat;
+    plan.linker_delay_iat = delay_iat;
+    plan.runtime_pointers = named(RUNTIME_POINTERS);
+}
+
+fn delay_tables_inside(image: &PeImage<'_>, delay_iat: &[Range<usize>]) -> bool {
+    let Some(directory) = image.directory(DELAY_IMPORT_DIRECTORY) else {
+        return true;
+    };
+    let bytes = image.bytes();
+    let start = directory.rva().as_usize();
+    let count = (directory.size() as usize / DELAY_DESCRIPTOR_SIZE).min(MAX_IMPORT_DESCRIPTORS);
+
+    (0..count)
+        .map(|index| start.saturating_add(index.saturating_mul(DELAY_DESCRIPTOR_SIZE)))
+        .map_while(|at| {
+            let iat = read_u32(bytes, at.checked_add(DELAY_IAT_OFFSET)?)?;
+            let attributes = read_u32(bytes, at.checked_add(DELAY_ATTRIBUTES_OFFSET)?)?;
+            (iat != 0).then_some((iat as usize, attributes))
+        })
+        .all(|(iat, attributes)| {
+            attributes & DELAY_ATTRIBUTES_RVA_BASED != 0
+                && delay_iat.iter().any(|range| range.contains(&iat))
+        })
+}
+
+fn parallel_lookup(
+    bytes: &[u8],
+    iat: &[Range<usize>],
+    lookup: &[Range<usize>],
+    width: usize,
+) -> Option<usize> {
+    let ([iat], [lookup]) = (iat, lookup) else {
+        return None;
+    };
+    (iat.len() == lookup.len()).then_some(())?;
+
+    let mirrors = (0..iat.len()).step_by(width).all(|offset| {
+        let slot = read_pointer(bytes, iat.start.saturating_add(offset), width);
+        let asked = read_pointer(bytes, lookup.start.saturating_add(offset), width);
+        matches!((slot, asked), (Some(slot), Some(asked)) if (slot == 0) == (asked == 0))
+    });
+    mirrors.then_some(lookup.start)
+}
+
+fn name_by_linker_lookup(image: &PeImage<'_>, exports: &ExportIndex, plan: &mut ImportPlan) {
+    let (Some(lookup), [iat]) = (plan.linker_lookup, plan.linker_iat.as_slice()) else {
+        return;
+    };
+    let iat = iat.clone();
+    let bytes = image.bytes();
+    let kind = image.model().kind;
+    let width = kind.pointer_width();
+    let by_ordinal = kind.ordinal_flag() as usize;
+
+    for group in &mut plan.groups {
+        let slots: Vec<u32> = group.slots(width).collect();
+        for (entry, slot) in group.entries.iter_mut().zip(slots) {
+            let at = slot as usize;
+            if !iat.contains(&at) {
+                continue;
+            }
+
+            let value = read_pointer(bytes, at, width);
+            let asked = read_pointer(bytes, lookup.saturating_add(at - iat.start), width);
+            let (Some(value), Some(asked)) = (value, asked) else {
+                continue;
+            };
+
+            if asked & by_ordinal != 0 {
+                let ordinal = (asked & usize::from(u16::MAX)) as u32;
+                let exported = exports.resolve_ordinal(value, ordinal);
+                if exported.is_some_and(|symbol| symbol.module.eq_ignore_ascii_case(&group.module))
+                {
+                    entry.name = None;
+                    entry.ordinal = ordinal;
+                }
+                continue;
+            }
+
+            let name = read_printable_name(bytes, asked.saturating_add(HINT_SIZE))
+                .filter(|name| exports.export_named(value, &group.module, name).is_some());
+            if let Some(name) = name {
+                entry.name = Some(name.to_owned());
+            }
+        }
+    }
+}
+
+fn resolved_iat_shape(
+    bytes: &[u8],
+    observed_base: usize,
+    exports: &ExportIndex,
+    range: &Range<usize>,
+    width: usize,
+) -> bool {
+    let image = observed_base..observed_base.saturating_add(bytes.len());
+    let values: Option<Vec<usize>> = range
+        .clone()
+        .step_by(width)
+        .map(|at| read_pointer(bytes, at, width))
+        .collect();
+    let Some(values) = values else {
+        return false;
+    };
+
+    let resolved = |value: &usize| !image.contains(value) && exports.covers(*value);
+    values.first().is_some_and(|first| *first != 0)
+        && values.last() == Some(&0)
+        && values.windows(2).all(|pair| pair[0] != 0 || pair[1] != 0)
+        && values.iter().all(|value| *value == 0 || resolved(value))
+}
+
 // ucrt's _exit and _Exit share an address
-fn startup_hints(image: &PeImage<'_>, observed_base: usize) -> NameHints {
+fn startup_hints(image: &PeImage<'_>, observed_base: usize, started: Option<usize>) -> NameHints {
     let bytes = image.bytes();
     let model = image.model();
-    let Some(entry) = read_u32(bytes, model.entry_point_offset) else {
+    let Some(entry) = started.or_else(|| Some(read_u32(bytes, model.entry_point_offset)? as usize))
+    else {
         return NameHints::new();
     };
 
     let x64 = model.kind == PeKind::Pe32Plus;
-    msvc_startup_slots(bytes, entry as usize, x64, observed_base)
+    msvc_startup_slots(bytes, entry, x64, observed_base)
         .into_iter()
         .filter_map(|slot| {
             Some((
@@ -357,11 +567,16 @@ fn sole_orphaned_table(
     exports: &ExportIndex,
     plan: &mut ImportPlan,
 ) -> Option<Vec<u8>> {
-    let scan = scan_for_orphaned_descriptors(image, exports);
+    let scan = scan_for_orphaned_descriptors(image, exports, plan.stub.as_slice());
     plan.counts.descriptor_scan_truncated |= usize::from(scan.truncated);
 
     let rivals = scan.tables.len();
-    let table = sole_table(scan.tables, scan.truncated);
+    let table = sole_table(scan.tables, scan.truncated).filter(|table| {
+        let thunks = table.as_chunks::<IMPORT_DESCRIPTOR_SIZE>().0.iter();
+        !thunks
+            .filter_map(|descriptor| read_u32(descriptor, IMPORT_IAT_OFFSET))
+            .any(|thunk| plan.loader_slots.contains(&thunk))
+    });
 
     plan.counts.table_located_by_scan |= usize::from(table.is_some());
     if rivals > 1 {
@@ -420,7 +635,7 @@ fn pointed_at_variable_slots(
             continue;
         };
 
-        // gcc's .refptr is read-only; an indirect store cannot be seen
+        // gcc's .refptr is read-only
         let constant = !pointer.is_writable();
         match constant && !plan.stores_unseen && !plan.stores_to(slot) {
             true => evidence.accepted.insert(slot),
@@ -455,7 +670,7 @@ fn data_section_at<'a>(
 
     image.model().sections.iter().find(|section| {
         let range = section.range();
-        section.is_data() && range.start <= start && end <= range.end
+        section.can_hold_data() && range.start <= start && end <= range.end
     })
 }
 
@@ -570,7 +785,7 @@ fn record_recovered_tier(plan: &mut ImportPlan, source: ImportSource, entries: u
 }
 
 fn read_printable_name(bytes: &[u8], offset: usize) -> Option<&str> {
-    (offset != 0).then_some(())?; // a zero rva names nothing
+    (offset != 0).then_some(())?;
     bytes::read_ascii(bytes, offset, MAX_NAME_LENGTH).filter(|name| {
         name.bytes()
             .all(|byte| byte == b' ' || byte.is_ascii_graphic())

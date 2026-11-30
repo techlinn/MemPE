@@ -20,10 +20,34 @@ pub(super) fn scan_trusted_ranges(
 ) {
     let memory = image.bytes();
     let model = image.model();
-    let declared_iat = image.directory(IAT_DIRECTORY).and_then(|iat| {
-        let rva = iat.rva().get();
-        Some(rva as usize..rva.checked_add(iat.size())? as usize)
-    });
+
+    if !plan.linker_iat.is_empty() {
+        for iat in plan.linker_iat.clone() {
+            let scan = ImportScan {
+                start: iat.start,
+                end: iat.end.min(memory.len()),
+                source: ImportSource::Attested,
+            };
+            scan_import_range(
+                memory,
+                observed_base,
+                model.kind,
+                exports,
+                scan,
+                referenced,
+                plan,
+            );
+        }
+        return;
+    }
+
+    let declared_iat = image
+        .directory(IAT_DIRECTORY)
+        .and_then(|iat| {
+            let rva = iat.rva().get();
+            Some(rva as usize..rva.checked_add(iat.size())? as usize)
+        })
+        .filter(|iat| !plan.stub_owns(iat.start));
 
     for section in &model.sections {
         if section.characteristics() & (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE) == 0 {
@@ -103,7 +127,7 @@ pub(super) fn scan_import_range(
         };
         offset = offset.saturating_add(width);
 
-        if value == 0 {
+        if value == 0 || plan.not_an_import(slot) {
             segments.push(std::mem::take(&mut segment));
             continue;
         }
@@ -111,7 +135,7 @@ pub(super) fn scan_import_range(
         let scanned = source == ImportSource::Scanned;
         let thunked = image_offset(observed_base, memory.len(), value).is_some();
         let found = match scanned && thunked {
-            true => Err(Missing::Unresolved), // an exact export address, not a path through a stub
+            true => Err(Missing::Unresolved),
             false => slot_candidate(memory, observed_base, kind, exports, slot, &segment, plan),
         };
 
@@ -128,7 +152,7 @@ pub(super) fn scan_import_range(
         .iter_mut()
         .map(|segment| std::mem::take(&mut segment.entries))
         .collect();
-    let tied = settle_runs(&mut tables, width, exports); // the table's runs name each other
+    let tied = settle_runs(&mut tables, width, exports);
     for ((mut segment, entries), tied) in segments.into_iter().zip(tables).zip(tied) {
         segment.entries = entries;
         close_segment(segment, tied, width, source, referenced, plan);
@@ -182,7 +206,7 @@ fn slot_candidate(
     };
     let hinted = [&plan.name_hints, &plan.startup_hints]
         .into_iter()
-        .find_map(|hints| hints.get(&slot).and_then(apply)); // the packer's record first
+        .find_map(|hints| hints.get(&slot).and_then(apply));
     let (symbol, aliased) = match hinted {
         Some(hinted) => (hinted, false),
         None => (symbol, aliased),
@@ -208,7 +232,7 @@ fn close_segment(
         plan.counts.lost_import_slots = plan
             .counts
             .lost_import_slots
-            .saturating_add(segment.unresolved); // unbound delay slots are counted apart
+            .saturating_add(segment.unresolved);
     }
 
     if segment.entries.is_empty() {
@@ -312,7 +336,7 @@ pub(super) fn named_in(
     value: usize,
     module: &str,
 ) -> Option<(ExportSymbol, bool)> {
-    let mut names = exports.names_in(value, module); // the shared alias rule
+    let mut names = exports.names_in(value, module);
     let name = names.next()?;
     let aliased = names.next().is_some();
 
@@ -328,16 +352,15 @@ fn named_by(
     exports
         .export_named(entry.value, module, name)
         .map(|symbol| (symbol, entry.aliased))
-        .or_else(|| named_in(exports, entry.value, module)) // a forwarder keeps its own name
+        .or_else(|| named_in(exports, entry.value, module))
 }
 
 struct Tie {
     table: usize,
-    at: Range<usize>, // in that table's entries
+    at: Range<usize>,
     modules: Vec<String>,
 }
 
-// one descriptor, so one run, per dll
 pub(super) fn settle_runs(
     tables: &mut [Vec<SlotCandidate>],
     width: usize,
@@ -405,7 +428,6 @@ pub(super) fn settle_runs(
     tied
 }
 
-// for each tie, the one name no other run takes or ties on
 fn unshared(ties: &[Tie], named_by_settled: impl Fn(&str) -> bool) -> Vec<Option<String>> {
     let taken_elsewhere = |tie: &Tie, module: &str| {
         named_by_settled(module)

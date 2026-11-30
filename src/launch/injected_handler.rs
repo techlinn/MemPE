@@ -16,9 +16,9 @@ use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject}
 
 use super::code_cache::{CodeCache, Refusal};
 use super::debug_loop::{self, BEFORE_PROGRAM};
+use super::packer_windows::PackerWindows;
 use super::remote_memory;
 use super::spawn::ChildProcess;
-use super::splash_screen::Splash;
 use super::stop_point::{self, Hit, Image, Stop};
 use super::thread_context::{self, NATIVE_RIP, NATIVE_RSP, WOW64_EIP, WOW64_ESP};
 use crate::pe::{PAGE_SIZE, PeKind};
@@ -43,10 +43,10 @@ const ADD_HANDLER: &str = "RtlAddVectoredExceptionHandler";
 const FIRST: i32 = 1;
 
 const LOCK: usize = 0x00;
-const REPORT: usize = 0x08; // faulting thread's CONTEXT, zero when idle
+const REPORT: usize = 0x08;
 const VERDICT: usize = 0x10;
-const SERIAL: usize = 0x18; // tells a new report at the same address
-const RANGES: usize = 0x40; // start/end pairs, a zero start ends
+const SERIAL: usize = 0x18;
+const RANGES: usize = 0x40;
 const RESUME: u64 = 1;
 
 const BUCKETS: usize = 0x1000;
@@ -56,7 +56,7 @@ const KNOWN_SIZE: usize = (BUCKETS + PROBES) * 2 * size_of::<u64>();
 pub(super) struct InjectedHandler {
     code: usize,
     block: usize,
-    known: usize, // address then copy, per bucket
+    known: usize,
     kind: PeKind,
     pub(super) stub: usize,
     pub(super) stub_breakpoint: usize,
@@ -109,7 +109,7 @@ impl InjectedHandler {
         &self,
         child: &ChildProcess,
         image: &mut Image,
-        splash: &mut Splash,
+        windows: &mut PackerWindows,
         deadline: Instant,
     ) -> AppResult<Stop> {
         let process = child.process.raw();
@@ -124,7 +124,7 @@ impl InjectedHandler {
                 .filter(|(serial, _)| Some(*serial) != answered);
             let Some((serial, context)) = report else {
                 fail_if_exited(process)?;
-                splash.poke();
+                windows.answer();
                 std::thread::yield_now();
                 continue;
             };
@@ -188,7 +188,7 @@ impl InjectedHandler {
 
         if let Some(bucket) = free {
             let _ = remote_memory::write(process, bucket + width, &copy.to_le_bytes()[..width])
-                && remote_memory::write(process, bucket, &address.to_le_bytes()[..width]); // the handler matches on this one
+                && remote_memory::write(process, bucket, &address.to_le_bytes()[..width]);
         }
     }
 
@@ -197,7 +197,7 @@ impl InjectedHandler {
         let serial = read(SERIAL)?;
         let context = read(REPORT).filter(|&context| context != 0)?;
 
-        (read(SERIAL)? == serial).then_some((serial, context)) // handler bumps the serial before publishing
+        (read(SERIAL)? == serial).then_some((serial, context))
     }
 
     fn answer_resume(
@@ -259,7 +259,7 @@ impl InjectedHandler {
         let mut wait = a.create_label();
         let mut pass = a.create_label();
 
-        a.mov(rax, qword_ptr(rcx))?; // the exception record
+        a.mov(rax, qword_ptr(rcx))?;
         a.cmp(dword_ptr(rax), ACCESS_VIOLATION)?;
         a.jne(pass)?;
         a.mov(rdx, qword_ptr(rax + RECORD_FAULT_TARGET))?;
@@ -296,7 +296,7 @@ impl InjectedHandler {
         a.jmp(pop_return)?;
         a.set_label(&mut plain_return)?;
         a.xor(r11d, r11d)?;
-        a.set_label(&mut pop_return)?; // lone ret probes
+        a.set_label(&mut pop_return)?;
         a.mov(r10, qword_ptr(r8 + NATIVE_RSP))?;
         a.mov(rax, qword_ptr(r10))?;
         a.mov(qword_ptr(r8 + NATIVE_RIP), rax)?;
@@ -373,7 +373,7 @@ impl InjectedHandler {
         let mut missed = a.create_label();
         let mut pass = a.create_label();
 
-        a.mov(ecx, dword_ptr(esp + 4))?; // the exception pointers
+        a.mov(ecx, dword_ptr(esp + 4))?;
         a.mov(eax, dword_ptr(ecx))?;
         a.cmp(dword_ptr(eax), ACCESS_VIOLATION)?;
         a.jne(pass)?;
@@ -477,7 +477,7 @@ impl InjectedHandler {
         if self.kind == PeKind::Pe32Plus {
             let mut a = CodeAssembler::new(64)?;
             a.mov(rbx, rsp)?;
-            a.and(rsp, -16)?; // align for the call
+            a.and(rsp, -16)?;
             a.sub(rsp, 0x20)?;
             a.mov(ecx, FIRST)?;
             a.mov(rdx, self.code as u64)?;

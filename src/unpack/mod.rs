@@ -37,8 +37,8 @@ pub(crate) struct Origin<'a> {
     pub(crate) exports: &'a ExportIndex,
     pub(crate) memory: &'a ProcessMemory<'a>,
     pub(crate) disk: OnceCell<Option<Vec<u8>>>,
-    pub(crate) program_start: Option<usize>, // launch stop, rva
-    pub(crate) hooked_exports: OnceCell<HashMap<u64, Option<u64>>>, // hook landing to the export it hooks
+    pub(crate) program_start: Option<usize>,
+    pub(crate) hooked_exports: OnceCell<HashMap<u64, Option<u64>>>,
 }
 
 pub(crate) fn file_base(file: &[u8], model: &PeModel) -> Option<usize> {
@@ -46,7 +46,6 @@ pub(crate) fn file_base(file: &[u8], model: &PeModel) -> Option<usize> {
 }
 
 impl Origin<'_> {
-    // last resort for a packer that found no entry: no runtime shape vouches for it
     pub(crate) fn launch_entry(&self, code: &[Range<usize>]) -> Option<usize> {
         self.program_start
             .filter(|start| code.iter().any(|range| range.contains(start)))
@@ -56,7 +55,7 @@ impl Origin<'_> {
         let read = || {
             let file = File::open(self.file?).ok()?;
             let fits = file.metadata().ok()?.len() <= MAX_PACKED_FILE;
-            fits.then_some(())?; // a cut file would parse as a different one
+            fits.then_some(())?;
 
             let mut bytes = Vec::new();
             file.take(MAX_PACKED_FILE).read_to_end(&mut bytes).ok()?;

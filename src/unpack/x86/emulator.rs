@@ -4,6 +4,7 @@ use std::ops::Range;
 use iced_x86::Instruction;
 
 use super::execute::Width;
+use super::run_loop::{Halt, Moment, Next};
 use crate::pe::process_memory::ProcessMemory;
 use crate::process::os_version;
 use crate::unpack::x86::branches::decode_one;
@@ -16,15 +17,15 @@ use crate::unpack::x86::x87::X87;
 pub(super) const STUB_STACK_SIZE: u64 = 0x1_0000;
 const STACK_BASE_64: u64 = 0x7FF0_0000_0000;
 const STACK_BASE_32: u64 = 0x6000_0000;
-const LARGEST_INTEGER: usize = 8; // bytes one read or write carries
+const LARGEST_INTEGER: usize = 8;
 
 pub(super) const CARRY_FLAG: u64 = 1 << 0;
-pub(super) const RESERVED_FLAG: u64 = 1 << 1; // always set
+pub(super) const RESERVED_FLAG: u64 = 1 << 1;
 pub(super) const PARITY_FLAG: u64 = 1 << 2;
 pub(super) const ADJUST_FLAG: u64 = 1 << 4;
 pub(super) const ZERO_FLAG: u64 = 1 << 6;
 pub(super) const SIGN_FLAG: u64 = 1 << 7;
-pub(super) const INTERRUPT_FLAG: u64 = 1 << 9; // always set in user mode, popf cannot clear it
+pub(super) const INTERRUPT_FLAG: u64 = 1 << 9;
 pub(super) const DIRECTION_FLAG: u64 = 1 << 10;
 pub(super) const OVERFLOW_FLAG: u64 = 1 << 11;
 pub(super) const STATUS_FLAGS: u64 =
@@ -64,7 +65,7 @@ const TEB_32: TebFields = TebFields {
 };
 
 const TEB_BASE_64: u64 = 0x7FFE_0000_0000;
-const TEB_BASE_32: u64 = 0x7FFD_8000; // below 4 gb
+const TEB_BASE_32: u64 = 0x7FFD_8000;
 const SPARE_BASES_64: [u64; 3] = [0x7FE0_0000_0000, 0x1000_0000_0000, 0x0200_0000_0000];
 const SPARE_BASES_32: [u64; 4] = [0x5000_0000, 0x3000_0000, 0x2000_0000, 0x0800_0000];
 const TEB_LANE: u64 = 0x0100_0000;
@@ -102,7 +103,6 @@ fn stack_base(bits: u32) -> u64 {
     }
 }
 
-// a stack and thread blocks for running whole functions
 pub(super) fn exec_bases(bits: u32, taken: impl Fn(&Range<u64>) -> bool) -> Option<(u64, u64)> {
     let stack = clear_base(stack_base(bits), FUNCTION_STACK_SIZE, 0, bits, &taken)?;
     let teb = clear_base(teb_base(bits), THREAD_BLOCKS, TEB_LANE, bits, &taken)?;
@@ -116,8 +116,8 @@ pub(super) fn overlaps(range: &Range<u64>, start: u64, length: u64) -> bool {
 const BUDGET: usize = 50_000;
 const OBSERVE_BUDGET: usize = 200_000;
 const STRING_BUDGET: u64 = 1 << 24;
-const FUNCTION_STACK_SIZE: u64 = 0x20_0000; // vm frames
-const FRAME_SLOTS: u64 = 8; // marked caller slots
+const FUNCTION_STACK_SIZE: u64 = 0x20_0000;
+const FRAME_SLOTS: u64 = 8;
 const SHORTEST_STUB: usize = 8;
 
 #[derive(Default)]
@@ -146,9 +146,9 @@ pub(super) struct Cpu<'a> {
     pub(super) x87: X87,
     pub(super) xmm: [u128; 16],
     pub(super) string_fuel: u64,
-    pub(super) outside: Option<&'a ProcessMemory<'a>>, // read-only
-    pub(super) unmapped: Option<u64>,                  // noise seed
-    arena: Option<Range<u64>>,                         // what fresh_buffer has left to hand out
+    pub(super) outside: Option<&'a ProcessMemory<'a>>,
+    pub(super) unmapped: Option<u64>,
+    arena: Option<Range<u64>>,
 }
 
 struct Region {
@@ -219,7 +219,7 @@ pub(crate) enum Flow {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Gpr(pub(super) u8); // encoding number, 0 to 15
+pub(crate) struct Gpr(pub(super) u8);
 
 impl Gpr {
     pub(crate) fn number(self) -> u8 {
@@ -234,7 +234,7 @@ pub(crate) fn run_import_stub(
     start: u64,
     call_site: u64,
     seed: u64,
-    outside: Option<&ProcessMemory<'_>>, // memory the packer allocated, as captured
+    outside: Option<&ProcessMemory<'_>>,
 ) -> Result<Resolved, Failure> {
     let mut cpu = Cpu::new(image, image_base, bits, outside).ok_or(Failure::Unmodelled)?;
     cpu.run(start, call_site, seed)
@@ -243,7 +243,7 @@ pub(crate) fn run_import_stub(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StubExit {
     Returns(u64),
-    TailJumps, // jump to an import
+    TailJumps,
     Unknown,
 }
 
@@ -275,17 +275,17 @@ struct Behaviour {
     returned: bool,
     left_to: Option<u64>,
     regs: Vec<u64>,
-    float_result: u128, // xmm0
+    float_result: u128,
     x87: X87,
-    backwards: bool,            // df
-    outgoing: Vec<Option<u64>>, // stack arguments of the call that left
+    direction_flag: bool,
+    outgoing: Vec<Option<u64>>,
     writes: BTreeMap<u64, u8>,
     buffers: Vec<Vec<u8>>,
 }
 
 const POINTER_BUFFERS_64: u64 = 0x7FFD_0000_0000;
 const POINTER_BUFFERS_32: u64 = 0x5F00_0000;
-pub(crate) const RAX: usize = 0; // gpr indices
+pub(crate) const RAX: usize = 0;
 pub(crate) const RCX: usize = 1;
 pub(crate) const RDX: usize = 2;
 pub(crate) const RBX: usize = 3;
@@ -302,7 +302,7 @@ const R13: usize = 13;
 const R14: usize = 14;
 const R15: usize = 15;
 pub(super) const X64_ARGUMENTS: [usize; 4] = [RCX, RDX, R8, R9];
-const RETURN_SENTINEL_64: u64 = 0xCAFE_BABE_D00D_0000; // no code lives there
+const RETURN_SENTINEL_64: u64 = 0xCAFE_BABE_D00D_0000;
 const RETURN_SENTINEL_32: u64 = 0xCAFE_B000;
 
 fn return_sentinel(bits: u32) -> u64 {
@@ -318,13 +318,13 @@ const ARENA_32: u64 = 0x5E00_0000;
 const ARENA_SIZE: u64 = 0x10_0000;
 const ARENA_BUFFER: u64 = 0x4000;
 const STACK_ARGS: u64 = 4;
-const HOME_SLOTS: u64 = 4; // x64 callers leave room for the register arguments
+const HOME_SLOTS: u64 = 4;
 
 #[derive(Clone, Copy)]
 enum Arguments {
     Seeded,
-    Pointers, // each points at its own buffer
-    Small,    // small args end loops
+    Pointers,
+    Small,
 }
 
 const ARGUMENTS: [Arguments; 3] = [Arguments::Seeded, Arguments::Pointers, Arguments::Small];
@@ -367,7 +367,7 @@ fn observe(
     let argument_regs: &[usize] = match (left_to, bits) {
         (None, _) => &[],
         (Some(_), 64) => &X64_ARGUMENTS,
-        (Some(_), _) => &[RCX, RDX], // thiscall, fastcall
+        (Some(_), _) => &[RCX, RDX],
     };
     let outgoing = match stop {
         Stop::Left(_) => cpu.outgoing_arguments(),
@@ -375,7 +375,7 @@ fn observe(
     };
 
     let wide_result: &[usize] = match (returned, bits) {
-        (true, 32) => &[RDX], // high half of a 64-bit return
+        (true, 32) => &[RDX],
         _ => &[],
     };
 
@@ -390,7 +390,7 @@ fn observe(
             .collect(),
         float_result: cpu.xmm[0],
         x87: cpu.x87,
-        backwards: cpu.flags.df,
+        direction_flag: cpu.flags.df,
         outgoing,
         buffers: cpu
             .extra
@@ -402,7 +402,7 @@ fn observe(
             .overlay
             .unwrap_or_default()
             .into_writes()
-            .filter(|(at, _)| !private.contains(at)) // packer state
+            .filter(|(at, _)| !private.contains(at))
             .collect(),
     })
 }
@@ -445,7 +445,6 @@ enum Stop {
 }
 
 impl<'a> Cpu<'a> {
-    // the stack must not shadow captured process memory
     pub(super) fn new(
         image: &'a [u8],
         image_base: u64,
@@ -497,7 +496,7 @@ impl<'a> Cpu<'a> {
             unmapped: None,
             arena: None,
         };
-        cpu.gpr[RSP] = stack_base + size / 2; // mid stack
+        cpu.gpr[RSP] = stack_base + size / 2;
         cpu
     }
 
@@ -542,7 +541,7 @@ impl<'a> Cpu<'a> {
             }
         }
         if bits == 32 {
-            cpu.write_mem(teb_base, ptr, SEH_CHAIN_END); // fs:[0]
+            cpu.write_mem(teb_base, ptr, SEH_CHAIN_END);
         }
 
         cpu
@@ -567,7 +566,6 @@ impl<'a> Cpu<'a> {
         self.pass_arguments(stack, |k| (k * 7 + 3) % SMALL_ARGUMENT)
     }
 
-    // zeroed writable memory, as an allocating api would return
     pub(super) fn fresh_buffer(&mut self) -> Option<u64> {
         if self.arena.is_none() {
             let preferred = match self.bits {
@@ -629,7 +627,7 @@ impl<'a> Cpu<'a> {
         let ptr = u64::from(self.bits / 8);
         let first = match self.bits {
             64 => 1 + HOME_SLOTS,
-            _ => 1, // past the return address
+            _ => 1,
         };
 
         (first..first + STACK_ARGS)
@@ -691,21 +689,15 @@ impl<'a> Cpu<'a> {
         }
         self.rip = entry;
 
-        for _ in 0..OBSERVE_BUDGET {
-            if self.rip == sentinel {
-                return Stop::Returned;
-            }
-            let Some(insn) = self.fetch() else {
-                return match self.in_image(self.rip) {
-                    true => Stop::Fault,
-                    false => Stop::Left(self.rip),
-                };
-            };
-            if self.step(&insn).is_none() {
-                return Stop::Fault;
-            }
+        let run = self.drive(OBSERVE_BUDGET, |cpu, moment| match moment {
+            Moment::Fetch if cpu.rip == sentinel => Next::Stop(Stop::Returned),
+            _ => Next::Go,
+        });
+        match run {
+            Ok(stop) => stop,
+            Err(Halt::Unfetchable) if !self.in_image(self.rip) => Stop::Left(self.rip),
+            Err(_) => Stop::Fault,
         }
-        Stop::Fault
     }
 
     fn run(&mut self, start: u64, call_site: u64, seed: u64) -> Result<Resolved, Failure> {
@@ -725,36 +717,40 @@ impl<'a> Cpu<'a> {
         let after_call = call_site.saturating_add(REL32_LEN as u64);
         let returns = after_call..=after_call.saturating_add(MAX_CALL_PADDING);
         self.rip = start;
+        let mut steps = 0;
 
-        for steps in 0..BUDGET {
-            let left = returns.contains(&self.rip) || !self.in_image(self.rip);
+        let run = self.drive(BUDGET, |cpu, moment| {
+            if !matches!(moment, Moment::Fetch) {
+                return Next::Go;
+            }
+
+            let left = returns.contains(&cpu.rip) || !cpu.in_image(cpu.rip);
             if left && steps < SHORTEST_STUB {
-                return Err(Failure::Coincidence);
+                return Next::Stop(Err(Failure::Coincidence));
             }
-            if returns.contains(&self.rip) {
-                return self
-                    .returned(frame, &marks, &seeds)
-                    .ok_or(Failure::Mismatch);
+            steps += 1;
+            if returns.contains(&cpu.rip) {
+                return Next::Stop(cpu.returned(frame, &marks, &seeds).ok_or(Failure::Mismatch));
             }
-            if !self.in_image(self.rip) {
-                let reached_api = plausible(self.rip, self.bits);
-                return self.escaped(frame, &marks, &seeds).ok_or(if reached_api {
-                    Failure::Mismatch
-                } else {
-                    Failure::Coincidence
-                });
+            if !cpu.in_image(cpu.rip) {
+                let reached_api = plausible(cpu.rip, cpu.bits);
+                return Next::Stop(cpu.escaped(frame, &marks, &seeds).ok_or(match reached_api {
+                    true => Failure::Mismatch,
+                    false => Failure::Coincidence,
+                }));
             }
+            Next::Go
+        });
 
-            let insn = self.fetch().ok_or(Failure::Coincidence)?;
-            let out_of_steps = |cpu: &Self| step_budget::ran_dry() || cpu.string_fuel == 0;
-            if self.step(&insn).is_none() {
-                return Err(match out_of_steps(self) {
-                    true => Failure::Budget,
-                    false => Failure::Unmodelled,
-                });
+        match run {
+            Ok(resolved) => resolved,
+            Err(Halt::Unfetchable) => Err(Failure::Coincidence),
+            Err(Halt::Faulted(_)) if step_budget::ran_dry() || self.string_fuel == 0 => {
+                Err(Failure::Budget)
             }
+            Err(Halt::Faulted(_)) => Err(Failure::Unmodelled),
+            Err(Halt::Exhausted) => Err(Failure::Budget),
         }
-        Err(Failure::Budget)
     }
 
     fn returned(&self, frame: u64, marks: &[u64], seeds: &[u64; 16]) -> Option<Resolved> {
@@ -825,7 +821,7 @@ impl<'a> Cpu<'a> {
                 zf: flag(3),
                 af: flag(4),
                 pf: flag(5),
-                df: false, // the abi keeps it clear
+                df: false,
             };
         }
 
@@ -978,7 +974,7 @@ fn plausible(value: u64, bits: u32) -> bool {
     (0x1_0000..ceiling).contains(&value)
 }
 
-pub(crate) const SEEDS: [u64; 3] = [0, 1, 2]; // flags clear, flags set, flags drawn
+pub(crate) const SEEDS: [u64; 3] = [0, 1, 2];
 
 pub(crate) fn agreed<T: PartialEq>(mut runs: impl Iterator<Item = Option<T>>) -> Option<T> {
     let first = runs.next()??;
@@ -1001,9 +997,9 @@ fn drawn(seed: u64, index: u64) -> u64 {
 fn poison(seed: u64, index: usize, bits: u32) -> u64 {
     let low = drawn(seed, index as u64 + 1);
     if bits == 64 {
-        0xC000_0000_0000_0000 | (low & 0x0000_FFFF_FFFF_FFFF) // never a canonical address
+        0xC000_0000_0000_0000 | (low & 0x0000_FFFF_FFFF_FFFF)
     } else {
-        0xC000_0000 | (low & 0x0FFF_FFFF) // above anything user mode maps
+        0xC000_0000 | (low & 0x0FFF_FFFF)
     }
 }
 

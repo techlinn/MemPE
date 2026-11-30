@@ -15,11 +15,10 @@ use crate::unpack::x86::opcodes::MAX_INSTRUCTION;
 const MAX_BLOCK: usize = 0x200;
 const ROOM: usize = 0x100 * PAGE_SIZE;
 
-// vmp runs vm pieces inside the functions it virtualized
 pub(super) struct CodeCache {
     kind: PeKind,
     copies: HashMap<usize, usize>,
-    pushed: HashSet<usize>, // return addresses the copies push
+    pushed: HashSet<usize>,
     room: usize,
     used: usize,
 }
@@ -38,7 +37,7 @@ struct Block {
 impl CodeCache {
     pub(super) fn new(process: HANDLE, kind: PeKind, near: usize) -> Option<Self> {
         let room = allocate_near(process, near, ROOM)?;
-        let executable = protect(process, room, ROOM, PAGE_EXECUTE_READ).is_some(); // writes still land
+        let executable = protect(process, room, ROOM, PAGE_EXECUTE_READ).is_some();
         if !executable {
             free(process, room);
             return None;
@@ -121,7 +120,7 @@ fn moved_block(code: &[u8], kind: PeKind, pc: usize) -> Option<Block> {
             }
             FlowControl::Call => {
                 if !is_near_immediate(&instruction) {
-                    return None; // far calls, syscall and the like have no target to jump to
+                    return None;
                 }
 
                 push_return(&mut moved, kind, next)?;
@@ -130,7 +129,7 @@ fn moved_block(code: &[u8], kind: PeKind, pc: usize) -> Option<Block> {
             }
             FlowControl::IndirectCall => {
                 if instruction.op0_kind() != OpKind::Register {
-                    return None; // a program calling an import, not vmp
+                    return None;
                 }
 
                 let through = match kind {
@@ -152,7 +151,6 @@ fn moved_block(code: &[u8], kind: PeKind, pc: usize) -> Option<Block> {
     ends(moved, None)
 }
 
-// the copy must push the address the original would have
 fn push_return(moved: &mut Vec<Instruction>, kind: PeKind, address: u64) -> Option<()> {
     match kind {
         PeKind::Pe32 => {
@@ -162,7 +160,7 @@ fn push_return(moved: &mut Vec<Instruction>, kind: PeKind, address: u64) -> Opti
             let top = MemoryOperand::with_base(Register::RSP);
             moved.push(Instruction::with1(Code::Push_r64, Register::RAX).ok()?);
             moved.push(Instruction::with2(Code::Mov_r64_imm64, Register::RAX, address).ok()?);
-            moved.push(Instruction::with2(Code::Xchg_rm64_r64, top, Register::RAX).ok()?); // no flags touched
+            moved.push(Instruction::with2(Code::Xchg_rm64_r64, top, Register::RAX).ok()?);
         }
     }
     Some(())

@@ -120,6 +120,9 @@ pub(crate) fn rebuild(
     let evidence = Protections {
         regions: captured.regions,
         page_flags: captured.page_flags,
+        ran: entry_point
+            .filter(|entry| entry.is_observed())
+            .map(|entry| entry.get() as usize),
     };
     let Resolution { source, fallback } = resolve_source_bytes(
         captured.memory,
@@ -157,7 +160,6 @@ fn choose_entry_point(
         .as_ref()
         .and_then(|packer| packer.report.entry_state());
 
-    // packers jump to their parked code with the first stack too
     let stored = read_u32(image.bytes(), image.model().entry_point_offset).ok();
     let stop_elsewhere = entry_point
         .filter(|entry| entry.is_observed())
@@ -177,10 +179,8 @@ fn choose_entry_point(
     }
 
     let entry_point = entry_point
-        .filter(|entry| packer_entry.is_none() || !entry.is_observed()) // -e still wins
-        .filter(|entry| {
-            !entry.is_handed_over() || !callbacks.contains(&(entry.get() as usize)) // the packer ran a callback first
-        });
+        .filter(|entry| packer_entry.is_none() || !entry.is_observed())
+        .filter(|entry| !entry.is_handed_over() || !callbacks.contains(&(entry.get() as usize)));
     if let (Some(entry), Some(findings)) = (entry_point, packer)
         && entry.is_handed_over()
     {
@@ -207,6 +207,7 @@ fn rebuild_source(
         disk_headers_used,
         salvaged_headers,
         mut packer,
+        generic,
         patched_sections,
         ..
     } = source;
@@ -216,6 +217,8 @@ fn rebuild_source(
     let memory = image.bytes();
     let model = image.model();
     let callbacks = tls_callbacks(memory, model, observed_base);
+    let started = entry_point.and_then(EntryPointRva::program_start);
+    let stub = started.and_then(|start| stub_section(model, memory, start));
     let entry_point = choose_entry_point(entry_point, &image, &callbacks, packer.as_mut());
 
     let restored_imports = packer
@@ -232,6 +235,8 @@ fn rebuild_source(
         exports,
         restored_imports,
         packer_ranges,
+        stub,
+        started,
     );
 
     let rejected_restored_table = matches!(restored_imports, Some(PackerImports::Intact))
@@ -276,7 +281,7 @@ fn rebuild_source(
         tls_callbacks: callbacks.len(),
         repaired_debug_entries: repairs.repaired_debug_entries,
         never_decrypted_sections: match unpacked {
-            true => 0, // unpacked: write signal void
+            true => 0,
             false => never_decrypted_sections(memory, &layouts, page_flags),
         },
         absent_sections: absent_sections(memory, &layouts),
@@ -301,10 +306,20 @@ fn rebuild_source(
             unusable_observed_entry,
             entry_unwind_covered: entry_unwind_covered(&repairs.unwind_ranges, final_entry_point),
             write_execute_sections: count_write_execute_sections(&layouts, regions),
-            packer: packer.map(|findings| findings.report),
+            packer: packer.map(|findings| findings.report).or(generic),
         },
         bytes: output,
     })
+}
+
+pub(super) fn stub_section(model: &PeModel, bytes: &[u8], started: usize) -> Option<Range<usize>> {
+    let stored = read_u32(bytes, model.entry_point_offset).ok()? as usize;
+    let section = model
+        .sections
+        .iter()
+        .find(|section| section.range().contains(&stored))?;
+
+    (!section.range().contains(&started)).then(|| section.range())
 }
 
 fn plan_imports(
@@ -313,6 +328,8 @@ fn plan_imports(
     exports: &ExportIndex,
     restored: Option<&PackerImports>,
     packer_ranges: &[Range<usize>],
+    stub: Option<Range<usize>>,
+    started: Option<usize>,
 ) -> ImportPlan {
     match restored {
         Some(PackerImports::Intact) => {
@@ -330,11 +347,11 @@ fn plan_imports(
             packer_ranges,
         ),
         Some(PackerImports::Unknown) => {
-            let mut plan = build_plan(image, observed_base, exports, packer_ranges);
+            let mut plan = build_plan(image, observed_base, exports, packer_ranges, None, None);
             plan.keep_iat_directory = true;
             plan
         }
-        None => build_plan(image, observed_base, exports, packer_ranges),
+        None => build_plan(image, observed_base, exports, packer_ranges, stub, started),
     }
 }
 

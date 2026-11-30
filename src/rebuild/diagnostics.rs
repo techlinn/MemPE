@@ -104,7 +104,7 @@ pub(super) fn invalid_pdata_sections(
     header_size: usize,
 ) -> usize {
     if model.kind == PeKind::Pe32 {
-        return 0; // x86: no unwind table
+        return 0;
     }
 
     let declared = model
@@ -155,7 +155,7 @@ fn unwind_table_is_bogus(
 fn used_entries(table: &[u8]) -> usize {
     trim_trailing_zeroes(table)
         .len()
-        .div_ceil(RUNTIME_FUNCTION_SIZE) // padding is not an entry
+        .div_ceil(RUNTIME_FUNCTION_SIZE)
 }
 
 fn trim_trailing_zeroes(bytes: &[u8]) -> &[u8] {

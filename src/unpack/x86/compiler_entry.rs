@@ -9,15 +9,13 @@ use crate::unpack::tables::{Search, sole};
 use crate::unpack::x86::opcodes::PUSH_IMM32;
 use crate::unpack::{find_patterns, hex, pattern_at};
 
-// msvc 2005+
-const MSVC_ENTRY_X64: &str = hex("48 83 EC 28 E8 ?? ?? ?? ?? 48 83 C4 28 E9 ?? ?? ?? ??"); // msvc mainCRTStartup
+const MSVC_ENTRY_X64: &str = hex("48 83 EC 28 E8 ?? ?? ?? ?? 48 83 C4 28 E9 ?? ?? ?? ??");
 const MSVC_CALL_X64: usize = 4; // after sub rsp, 28h
 const MSVC_STUB_X86: &str = hex("E8 ?? ?? ?? ?? E9 ?? ?? ?? ??"); // __security_init_cookie, jmp __scrt_common_main_seh
 const MSVC_INLINED_X86: &str = hex("E8 ?? ?? ?? ?? 6A ?? 68 ?? ?? ?? ?? E8"); // windows builds: cookie, then the body in place
 const MSVC_JUMP_X64: usize = 13; // to __scrt_common_main_seh
 const MSVC_JUMP_X86: usize = 5;
 const MSVC_MAIN_REACH: usize = 0x400;
-// _DllMainCRTStartup
 const MSVC_DLL_ENTRY_X64: &str = hex(concat!(
     "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 49 8B F8 8B DA 48 8B F1 83 FA 01 75 05 ",
     "E8 ?? ?? ?? ?? 4C 8B C7 8B D3 48 8B CE 48 8B 5C 24 30 48 8B 74 24 38 48 83 C4 20 5F ",
@@ -45,8 +43,8 @@ pub(crate) const MSVC_STARTUP_IMPORTS: &[&str] = &[
     "__p___argv",
     "__p___wargv",
 ];
-const COOKIE_X86: [u8; 4] = 0xBB40_E64E_u32.to_le_bytes(); // msvc's default security cookie
-const COOKIE_X64: [u8; 8] = 0x0000_2B99_2DDF_A232_u64.to_le_bytes();
+const DEFAULT_COOKIE_X86: [u8; 4] = 0xBB40_E64E_u32.to_le_bytes();
+const DEFAULT_COOKIE_X64: [u8; 8] = 0x0000_2B99_2DDF_A232_u64.to_le_bytes();
 const COOKIE_REACH: usize = 0x80;
 
 // mingw-w64: store __mingw_app_type, then __tmainCRTStartup
@@ -56,28 +54,26 @@ const MINGW_APP_TYPE_X64: usize = 13;
 const MINGW_X86: &str = hex("C7 05 ?? ?? ?? ?? ?? 00 00 00 E9 ?? ?? ?? ??");
 const MINGW_APP_TYPE_X86: usize = 6;
 const MINGW_JUMP_X86: usize = 10;
-const MINGW_CONSOLE: u8 = 0; // __mingw_app_type values
+const MINGW_CONSOLE: u8 = 0;
 const MINGW_GUI: u8 = 1;
 const TEB_SELF_X86: [u8; 6] = [0x64, 0xA1, 0x18, 0x00, 0x00, 0x00]; // mov eax, fs:[18h]
 const LOCK_CMPXCHG: [u8; 3] = [0xF0, 0x0F, 0xB1];
 const STARTUP_LOCK_REACH: usize = 0x60;
 
-// other runtimes
-const GO_RT0_X64: &str = hex("48 8B 3C 24 48 8D 74 24 08 E9"); // go _rt0_amd64
+const GO_RT0_X64: &str = hex("48 8B 3C 24 48 8D 74 24 08 E9");
 const GO_RT0_X86: &str = hex("83 EC 08 8B 44 24 08 8D 5C 24 0C 89 04 24 89 5C 24 04 E9");
 const JUMP: &str = hex("E9 ?? ?? ?? ??");
 const VB6_ENTRY: &str = hex("68 ?? ?? ?? ?? E8 ?? ?? ?? ??"); // push VBHeader / call ThunRTMain
 const VB6_HEADER_MAGIC: &[u8; 4] = b"VB5!";
-const VB6_PROJECT: usize = 0x30; // pointer to project info
+const VB6_PROJECT: usize = 0x30;
 const VB6_PROJECT_DATA: usize = 0x20;
 const DELPHI_INIT: &str = hex("B8 ?? ?? ?? ?? E8"); // mov eax, InitTable / call @InitExe
 const DELPHI_FRAME: &str = hex("55 8B EC");
 const DELPHI_FRAME_REACH: usize = 0x20; // c++builder opens a try frame first
 const MAX_DELPHI_UNITS: u32 = 100_000;
-const DELPHI_UNIT: usize = 8; // init and finalise pointers
+const DELPHI_UNIT: usize = 8;
 const DELPHI_UNITS_CHECKED: usize = 16;
 
-// older msvc and its msvcrt.dll startups
 const VC6_FRAME: &str = hex(concat!(
     "55 8B EC 6A FF 68 ?? ?? ?? ?? 68 ?? ?? ?? ?? 64 A1 00 00 00 00 50 64 89 25 00 00 00 00 ",
     "83 EC ?? 53 56 57 89 65 E8",
@@ -85,7 +81,7 @@ const VC6_FRAME: &str = hex(concat!(
 const VC6_FRAME_LEN: usize = 38;
 const VC6_OS_VERSION: &str = hex("FF 15 ?? ?? ?? ?? 33 D2 8A D4"); // static crt: GetVersion into _osver
 const VC6_TRY_STARTS: [&str; 2] = [hex("83 65 FC 00"), hex("33 DB 89 5D FC")];
-const SET_APP_TYPE: [&str; 2] = [hex("6A ?? FF 15"), hex("6A ?? 5F 57 FF 15")]; // msvcrt __set_app_type
+const SET_APP_TYPE: [&str; 2] = [hex("6A ?? FF 15"), hex("6A ?? 5F 57 FF 15")];
 const SEH_PROLOG_START: &str = hex("6A ?? 68 ?? ?? ?? ?? E8 ?? ?? ?? ??"); // frame size, scope table, __SEH_prolog
 const SEH_PROLOG_CALL: usize = 7;
 const SEH_PROLOG_LEN: usize = 12;
@@ -100,7 +96,7 @@ const MINGW_ORG_APP_TYPE: usize = 9;
 const TINY_CRT_ENTRY: &str = hex("55 8B EC 83 EC 44 56 FF 15 ?? ?? ?? ?? 8B F0 8A 06 3C 22"); // startupinfo frame, GetCommandLine, quoted name
 const SUBSYSTEM_GUI: u16 = 2;
 const SUBSYSTEM_CONSOLE: u16 = 3;
-const CONSOLE_APP: u8 = 1; // _set_app_type values
+const CONSOLE_APP: u8 = 1;
 const GUI_APP: u8 = 2;
 
 pub(crate) fn compiler_entry(
@@ -140,7 +136,7 @@ fn settled(recognised: impl IntoIterator<Item = Search<usize>>) -> Option<usize>
         match search {
             Search::One(entry) => found.push(entry),
             Search::None => {}
-            Search::Several => return None, // one runtime seen twice settles nothing
+            Search::Several => return None,
         }
     }
 
@@ -213,7 +209,7 @@ pub(crate) fn msvc_startup_stub(
     let (pattern, call, onward) = startup_stub(x64, dll);
     let mut stub: Vec<u8> = pattern
         .split_whitespace()
-        .map(|token| u8::from_str_radix(token, 16).unwrap_or_default()) // ?? is a rel32 byte
+        .map(|token| u8::from_str_radix(token, 16).unwrap_or_default())
         .collect();
 
     let from_entry = |target: usize| target.wrapping_sub(entry);
@@ -240,11 +236,11 @@ pub(crate) fn msvc_startup_slots(bytes: &[u8], entry: usize, x64: bool, base: us
             .ok()?
             .checked_sub(base)?;
         let jump = decode(target).next()?;
-        (jump.mnemonic() == Mnemonic::Jmp).then(|| memory_slot(&jump, base))? // the linker's import thunk
+        (jump.mnemonic() == Mnemonic::Jmp).then(|| memory_slot(&jump, base))?
     };
 
     decode(main)
-        .take_while(|insn| !insn.is_invalid() && insn.mnemonic() != Mnemonic::Int3) // padding ends it
+        .take_while(|insn| !insn.is_invalid() && insn.mnemonic() != Mnemonic::Int3)
         .filter_map(|insn| match insn.flow_control() {
             FlowControl::IndirectCall => memory_slot(&insn, base),
             FlowControl::Call => through_thunk(&insn),
@@ -260,7 +256,11 @@ fn memory_slot(insn: &Instruction, base: usize) -> Option<usize> {
 }
 
 pub(crate) fn sets_cookie(bytes: &[u8], function: usize, x64: bool) -> bool {
-    let cookie: &[u8] = if x64 { &COOKIE_X64 } else { &COOKIE_X86 };
+    let cookie: &[u8] = if x64 {
+        &DEFAULT_COOKIE_X64
+    } else {
+        &DEFAULT_COOKIE_X86
+    };
     let end = function.saturating_add(COOKIE_REACH).min(bytes.len());
     bytes
         .get(function..end)
@@ -300,7 +300,6 @@ fn mingw_entry_x86(bytes: &[u8], code: &[Range<usize>], subsystem: u16) -> Searc
     }))
 }
 
-// mingw-w64 __tmainCRTStartup spins on __native_startup_lock with the teb
 fn takes_startup_lock(bytes: &[u8], function: usize) -> bool {
     let end = function.saturating_add(STARTUP_LOCK_REACH).min(bytes.len());
     let Some(body) = bytes.get(function..end) else {
@@ -326,7 +325,6 @@ fn vc6_entry(bytes: &[u8], code: &[Range<usize>], app: Option<u8>) -> Search<usi
     }))
 }
 
-// the type must match the subsystem the linker wrote
 fn sets_app_type(bytes: &[u8], body: usize, app: Option<u8>) -> bool {
     let Some(app) = app else {
         return false;
@@ -344,7 +342,6 @@ fn sets_app_type(bytes: &[u8], body: usize, app: Option<u8>) -> bool {
         })
 }
 
-// vc7+ __tmainCRTStartup: GetVersionExA, or the managed-app check on its own header
 fn seh_prolog_entry(bytes: &[u8], code: &[Range<usize>], base: usize) -> Search<usize> {
     let in_code = |at: usize| code.iter().any(|range| range.contains(&at));
 
@@ -423,7 +420,7 @@ fn vb6_entry(bytes: &[u8], code: &[Range<usize>], base: usize) -> Search<usize> 
 pub(crate) fn vb6_data_start(bytes: &[u8], entry: usize, base: usize) -> Option<usize> {
     let header = vb6_header(bytes, entry, base)?;
     let project = absolute_rva(bytes, header + VB6_PROJECT, base)?;
-    absolute_rva(bytes, project + VB6_PROJECT_DATA, base) // runtime's .data start
+    absolute_rva(bytes, project + VB6_PROJECT_DATA, base)
 }
 
 fn vb6_header(bytes: &[u8], push: usize, base: usize) -> Option<usize> {

@@ -31,7 +31,7 @@ const FOLLOWED_DIRECTORIES: [usize; 8] = [
     EXPORT_DIRECTORY,
     RESOURCE_DIRECTORY,
     EXCEPTION_DIRECTORY,
-    BASERELOC_DIRECTORY, // holds no pointers
+    BASERELOC_DIRECTORY,
     DEBUG_DIRECTORY,
     TLS_DIRECTORY,
     LOAD_CONFIG_DIRECTORY,
@@ -123,7 +123,7 @@ pub(crate) fn evacuate(
         .directory(restored, RESOURCE_DIRECTORY)
         .is_none_or(|tree| walk_resources(restored, tree.rva().as_usize()).is_some());
 
-    resources_walk // an unread tree may keep leaves in the block
+    resources_walk
         && (0..model.directory_count)
             .filter(|directory| !matches!(*directory, IMPORT_DIRECTORY | SECURITY_DIRECTORY))
             .all(|directory| move_out(restored, model, directory, original, block, name).is_some())
@@ -152,8 +152,8 @@ fn move_out(
     }
 
     let followed = FOLLOWED_DIRECTORIES.contains(&directory)
-        && (directory != EXCEPTION_DIRECTORY || model.kind == PeKind::Pe32Plus); // runtime_functions reads x64 entries only
-    followed.then_some(())?; // table_references could not vouch for what it points at
+        && (directory != EXCEPTION_DIRECTORY || model.kind == PeKind::Pe32Plus);
+    followed.then_some(())?;
 
     let length = match directory {
         LOAD_CONFIG_DIRECTORY => load_config_length(restored, rva, size),
@@ -268,7 +268,7 @@ impl Tables<'_> {
         (0..length)
             .step_by(SCAN_STEP)
             .filter_map(|offset| self.pointer_at(at.saturating_add(offset)))
-            .filter_map(|address| address.checked_sub(self.base)) // any field that reads as an address counts
+            .filter_map(|address| address.checked_sub(self.base))
             .collect()
     }
 
@@ -293,7 +293,7 @@ impl Tables<'_> {
             .map(|index| at.saturating_add(index * DELAY_DESCRIPTOR_SIZE))
             .take_while(|descriptor| {
                 self.rva_at(descriptor.saturating_add(DELAY_NAME_OFFSET))
-                    .is_some_and(|name| name != 0) // terminator descriptor
+                    .is_some_and(|name| name != 0)
             })
             .flat_map(|descriptor| self.delay_descriptor_references(descriptor))
             .collect()
@@ -306,7 +306,7 @@ impl Tables<'_> {
             .is_some_and(|attributes| attributes & DELAY_ATTRIBUTES_RVA_BASED as usize != 0);
         let to_rva = |value: usize| match relative {
             true => Some(value),
-            false => value.checked_sub(self.base), // old linkers (delphi) write addresses
+            false => value.checked_sub(self.base),
         };
 
         let fields = DELAY_RVA_FIELDS
@@ -319,7 +319,7 @@ impl Tables<'_> {
             .filter(|lookups| *lookups != 0)
             .and_then(to_rva)
         else {
-            return fields.collect(); // offset 0 would read the dos header
+            return fields.collect();
         };
         let names = (0..MAX_TABLE_ENTRIES)
             .map_while(|slot| {

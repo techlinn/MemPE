@@ -12,18 +12,18 @@ use crate::unpack::x86::branches::{
 };
 use crate::unpack::x86::opcodes::{PUSH_REG, intel_nop};
 
-const ALIGNMENT: u64 = 16; // loop heads padded to this
+const ALIGNMENT: u64 = 16;
 const PLAIN_NOP: usize = 8; // msvc pads longer nops with operand size prefixes
 const OPERAND_SIZE: u8 = 0x66;
-const LONGEST_NOP: usize = 15; // msvc max nop with 66 prefixes
+const LONGEST_NOP: usize = 15;
 
 const REX: u8 = 0x40;
-const LOW_REGISTERS: u8 = 8; // push 50+r needs no rex
+const LOW_REGISTERS: u8 = 8;
 
 #[derive(Clone, Copy)]
 pub(super) struct Style {
-    reversed: bool,    // reg-reg direction most of the code uses
-    padded_push: bool, // most opening pushes carry a bare rex
+    reversed: bool,
+    padded_push: bool,
 }
 
 impl Style {
@@ -76,7 +76,7 @@ enum Operand {
     None,
     Register,
     Memory,
-    Immediate(Option<i64>), // compilers pick 0, 1, -1
+    Immediate(Option<i64>),
     Other,
 }
 
@@ -140,7 +140,7 @@ enum Item {
 
 pub(super) struct Laid {
     pub(super) code: Vec<Instruction>,
-    pub(super) padding: BTreeSet<u64>, // ips of the nops that only align
+    pub(super) padding: BTreeSet<u64>,
 }
 
 pub(super) fn lay_out(body: &Body, pieces: &BTreeMap<u64, Piece>, bits: u32) -> Option<Laid> {
@@ -161,7 +161,7 @@ pub(super) fn lay_out(body: &Body, pieces: &BTreeMap<u64, Piece>, bits: u32) -> 
             match pieces.get(&at)? {
                 Piece::Jump(next) => {
                     items.push(Item::Branch(near_jump(bits, 0)?, *next));
-                    work.insert(0, *next); // jumped-to blocks go last
+                    work.insert(0, *next);
                     break;
                 }
                 Piece::Code(code) => items.extend(code.iter().copied().map(Item::Insn)),
@@ -222,7 +222,7 @@ fn resolve(items: Vec<Item>, bits: u32) -> Option<Laid> {
         .count() as u64;
     let first = match bits {
         64 => u64::MAX - count,
-        _ => u64::from(u32::MAX) - count, // 32-bit targets wrap
+        _ => u64::from(u32::MAX) - count,
     };
 
     let mut labels = BTreeMap::new();

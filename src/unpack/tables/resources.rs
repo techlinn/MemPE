@@ -16,18 +16,18 @@ const RESOURCE_SUBDIRECTORY: u32 = 0x8000_0000;
 const MAX_RESOURCE_DEPTH: usize = 4;
 pub(super) const MAX_RESOURCE_ENTRIES: usize = 65_536;
 const LINKER_LEAF_ALIGNMENT: usize = 8;
-const RESOURCE_LEAF_ALIGNMENTS: [usize; 2] = [LINKER_LEAF_ALIGNMENT, 4]; // windows only needs 4
-pub(crate) const RESOURCE_SIZE_ALIGNMENT: usize = 8; // msvc pads to 8
+const RESOURCE_LEAF_ALIGNMENTS: [usize; 2] = [LINKER_LEAF_ALIGNMENT, 4];
+pub(crate) const RESOURCE_SIZE_ALIGNMENT: usize = 8;
 const BORLAND_LEAF_ALIGNMENT: usize = 4;
 const VISUAL_BASIC_FIRST_LEAF_ALIGNMENT: usize = 16;
 const VISUAL_BASIC_RUNTIMES: [&str; 2] = ["msvbvm60.dll", "msvbvm50.dll"];
-const BORLAND_RESOURCE: &[u8] = b"D\0V\0C\0L\0A\0L\0"; // in every delphi and c++builder program
+const BORLAND_RESOURCE: &[u8] = b"D\0V\0C\0L\0A\0L\0";
 const UNKNOWN_COMPILER_LAYOUT: &str = "msvc_layout_assumed";
 
 pub(crate) struct ResourceTree {
     pub(crate) structure_length: usize,
     pub(crate) data_entries: Vec<usize>,
-    pub(crate) kinds: Vec<[u32; 2]>, // type and name ids
+    pub(crate) kinds: Vec<[u32; 2]>,
 }
 
 pub(crate) fn walk_resources(bytes: &[u8], start: usize) -> Option<ResourceTree> {
@@ -283,11 +283,11 @@ pub(crate) fn lay_out_resources(
         .max()
         .unwrap_or(section.start)
         .max(section.start.checked_add(tree.bytes.len())?)
-        .max(section.start + kept_size.unwrap_or(0)); // a linker packs the directory and its leaves together
+        .max(section.start + kept_size.unwrap_or(0));
     restored
         .get(resources_end.min(section.end)..section.end)
         .is_some_and(|rest| rest.iter().all(|byte| *byte == 0))
-        .then_some(())?; // the section is wiped below
+        .then_some(())?;
 
     let leaves = leaves
         .into_iter()
@@ -333,7 +333,7 @@ pub(crate) fn linker_resource_layout(bytes: &[u8], start: usize) -> Option<Linke
             .collect()
     };
 
-    let mut tables = vec![(0usize, entries_of(0)?)]; // breadth first, as msvc
+    let mut tables = vec![(0usize, entries_of(0)?)];
     let mut seen = HashSet::from([0usize]);
     let mut total = tables[0].1.len();
     let mut next = 0;
@@ -362,7 +362,7 @@ pub(crate) fn linker_resource_layout(bytes: &[u8], start: usize) -> Option<Linke
         length = length.checked_add(RESOURCE_TABLE_SIZE + entries.len() * RESOURCE_ENTRY_SIZE)?;
     }
 
-    let leaves = walk_resources(bytes, start)?.data_entries; // depth first, unlike the tables
+    let leaves = walk_resources(bytes, start)?.data_entries;
     let mut leaf_offsets = HashMap::new();
     for leaf in &leaves {
         leaf_offsets.insert(*leaf, length);

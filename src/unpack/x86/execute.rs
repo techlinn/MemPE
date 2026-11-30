@@ -20,7 +20,7 @@ impl Cpu<'_> {
         let cell = self.gpr.get_mut(slot(r)?)?;
         match r.size() {
             8 => *cell = value,
-            4 => *cell = value & 0xFFFF_FFFF, // zero extends
+            4 => *cell = value & 0xFFFF_FFFF,
             _ if is_high_byte(r) => *cell = (*cell & !0xFF00) | ((value & 0xFF) << 8),
             n => {
                 let m = Width(n).mask();
@@ -49,7 +49,7 @@ impl Cpu<'_> {
             offset = offset.wrapping_add(scaled);
             width = index.size();
         }
-        Some(mask(offset, width)) // the address size is the registers' size
+        Some(mask(offset, width))
     }
 
     pub(super) fn effective_address(&self, insn: &Instruction) -> Option<u64> {
@@ -130,7 +130,7 @@ impl Cpu<'_> {
         }
         self.rip = insn.next_ip();
         if super::sse::is_sse(insn) {
-            return self.sse_step(insn); // string movsd shares mnemonic
+            return self.sse_step(insn);
         }
 
         match insn.mnemonic() {
@@ -167,7 +167,7 @@ impl Cpu<'_> {
                 self.set(insn, 0, v)
             }
             Mnemonic::Lea => {
-                let ea = self.offset_in_segment(insn)?; // no segment base
+                let ea = self.offset_in_segment(insn)?;
                 self.set(insn, 0, ea)
             }
             Mnemonic::Push => {
@@ -219,7 +219,7 @@ impl Cpu<'_> {
             Mnemonic::Inc => {
                 let cf = self.flags.cf;
                 let r = self.add(self.get(insn, 0)?, 1, false, self.width(insn, 0));
-                self.flags.cf = cf; // inc leaves cf
+                self.flags.cf = cf;
                 self.set(insn, 0, r)
             }
             Mnemonic::Dec => {
@@ -299,7 +299,7 @@ impl Cpu<'_> {
                 Some(())
             }
             Mnemonic::Call => {
-                let target = self.get(insn, 0)?; // before the push moves rsp
+                let target = self.get(insn, 0)?;
                 self.push(insn.next_ip())?;
                 self.rip = target;
                 Some(())
@@ -349,7 +349,7 @@ impl Cpu<'_> {
                 self.gpr[RAX] = 0;
                 self.gpr[RDX] = 0;
                 if insn.mnemonic() == Mnemonic::Rdtscp {
-                    self.gpr[RCX] = 0; // the processor id
+                    self.gpr[RCX] = 0;
                 }
                 Some(())
             }
@@ -449,7 +449,7 @@ impl Cpu<'_> {
             }
 
             let advance = |at: u64| match self.flags.df {
-                true => at.wrapping_sub(step) & mask, // std: backwards
+                true => at.wrapping_sub(step) & mask,
                 false => at.wrapping_add(step) & mask,
             };
             if matches!(kind, StringOp::Movs | StringOp::Lods | StringOp::Cmps) {
@@ -496,7 +496,7 @@ impl Cpu<'_> {
 
         let (address, bit) = match in_memory {
             true => {
-                let signed = width.sign_extend(index) as i64; // index reaches past the first element
+                let signed = width.sign_extend(index) as i64;
                 let element = signed.div_euclid(bits as i64) * width.bytes() as i64;
                 (
                     Some(self.effective_address(insn)?.wrapping_add(element as u64)),
@@ -610,7 +610,7 @@ impl Cpu<'_> {
         let r = match mnemonic {
             Mnemonic::Shl | Mnemonic::Sal => {
                 if count != 0 {
-                    self.flags.cf = count <= bits && (a >> (bits - count)) & 1 == 1; // shifted out entirely: clear
+                    self.flags.cf = count <= bits && (a >> (bits - count)) & 1 == 1;
                 }
                 if count < bits { (a << count) & m } else { 0 }
             }
@@ -792,7 +792,7 @@ impl Cpu<'_> {
                 full != widen(low)
             }
             _ => {
-                let full = widen(self.get(insn, 1)?).wrapping_mul(widen(self.get(insn, 2)?)); // iced zero-extends imm16 and imm32
+                let full = widen(self.get(insn, 1)?).wrapping_mul(widen(self.get(insn, 2)?));
                 let low = (full as u64) & width.mask();
                 self.set(insn, 0, low)?;
                 full != widen(low)
@@ -830,7 +830,7 @@ impl Cpu<'_> {
         let dividend = self.dividend(width)?;
         let (q, r) = (dividend / divisor, dividend % divisor);
         if q > u128::from(width.mask()) {
-            return None; // #DE
+            return None;
         }
         self.store_quotient_remainder(width, q as u64, r as u64)
     }
@@ -843,14 +843,14 @@ impl Cpu<'_> {
         }
         let dividend = self.dividend(width)? as i128;
         let bits = (2 * width.bits()).min(128);
-        let dividend = (dividend << (128 - bits)) >> (128 - bits); // sign extend
+        let dividend = (dividend << (128 - bits)) >> (128 - bits);
         let (q, r) = (
             dividend.checked_div(divisor)?,
             dividend.checked_rem(divisor)?,
         );
         let limit = i128::from(width.sign_bit());
         if !(-limit..limit).contains(&q) {
-            return None; // #DE
+            return None;
         }
         self.store_quotient_remainder(width, q as u64, r as u64)
     }
@@ -934,7 +934,7 @@ impl Cpu<'_> {
 
     pub(super) fn set_eflags(&mut self, v: u64) -> Option<()> {
         if v & !MODELLED_FLAGS != 0 {
-            return None; // trap, id and the rest
+            return None;
         }
 
         self.set_status_flags(v);
@@ -981,8 +981,8 @@ fn slot(r: Register) -> Option<usize> {
 
 #[derive(Clone, Copy)]
 enum Half {
-    Low,  // al, ax, eax, rax
-    High, // ah, dx, edx, rdx
+    Low,
+    High,
 }
 
 #[derive(Clone, Copy)]
@@ -994,11 +994,11 @@ enum Sum {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Carry {
     Ignored,
-    Taken, // adc and sbb
+    Taken,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Width(pub(super) usize); // bytes
+pub(super) struct Width(pub(super) usize);
 
 impl Width {
     const QWORD: Self = Self(8);
@@ -1033,7 +1033,7 @@ impl Width {
     fn count_mask(self) -> u64 {
         match self {
             Self::QWORD => 0x3F,
-            _ => 0x1F, // count is modulo 32 below 64-bit
+            _ => 0x1F,
         }
     }
 

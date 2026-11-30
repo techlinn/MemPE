@@ -17,7 +17,7 @@ const ORDINAL_MASK: usize = 0xFFFF;
 pub(super) struct Imports {
     range: Option<Range<usize>>,
     traced: usize,
-    through_vm: usize, // traced through themida's virtual machine
+    through_vm: usize,
     untraced: usize,
     virtualized: usize,
     other_tables: usize,
@@ -49,7 +49,7 @@ impl Imports {
         self.describe(report);
         let model = packed.model();
         if model.directory_offset(IAT_DIRECTORY).is_some() {
-            model.set_directory(restored, IAT_DIRECTORY, range.start, range.len())?; // themida wipes the header entry, not the table
+            model.set_directory(restored, IAT_DIRECTORY, range.start, range.len())?;
         }
 
         let end = packed.layout.original_end;
@@ -163,7 +163,7 @@ impl Tracer<'_> {
     }
 
     fn in_table(&self, at: usize) -> bool {
-        matches!(self.slot(at), Slot::Api | Slot::Wrapped(_)) // a wrapper that will not trace is still a slot
+        matches!(self.slot(at), Slot::Api | Slot::Wrapped(_))
     }
 }
 
@@ -306,7 +306,6 @@ fn neighbour_slot(
 fn name_hints(image: &[u8], kind: PeKind, program: Range<usize>, iat: &Range<usize>) -> NameHints {
     let width = kind.pointer_width();
     let ordinal = kind.ordinal_flag() as usize;
-    // names wiped, lookup table left
     let Some(lookups) = lookup_table(image, kind, program, iat) else {
         return NameHints::new();
     };
@@ -373,7 +372,7 @@ fn name_lengths(named: &[(usize, usize)]) -> Vec<(usize, NameHint)> {
                 continue;
             };
 
-            let longest = gap.saturating_sub(HINT_SIZE + 1); // hint, name, nul, even padding
+            let longest = gap.saturating_sub(HINT_SIZE + 1);
             let shortest = match Some(*record) == last {
                 true => 1, // module name follows its last record
                 false => longest.saturating_sub(1),

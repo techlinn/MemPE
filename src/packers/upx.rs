@@ -27,45 +27,45 @@ const NAME: PackerId = PackerId::Upx;
 const MAX_STORED_CANDIDATES: usize = 32;
 const PACK_HEADER_MAGIC: &[u8; 4] = b"UPX!";
 const PACK_HEADER_WINDOW: usize = 0x1000;
-const UNCOMPRESSED_LENGTH_OFFSET: usize = 16; // u_len inside the pack header
+const UNCOMPRESSED_LENGTH_OFFSET: usize = 16;
 const VERSION_LENGTH: usize = 4; // "5.30" before a nul and the magic
 const FILE_HEADER_END: usize = PE_SIGNATURE.len() + FILE_HEADER_SIZE;
 const EXTRA_INFO_SCAN: usize = 0x1000;
-const EXTRA_INFO_OFFSET_SIZE: usize = 4; // trailing u32, offset of extra info
-const IMPORT_FIELDS_SIZE: usize = 8; // import list offset and dll string rva
-const RELOCATION_FIELDS_SIZE: usize = 5; // stream offset and 16-bit list flags
+const EXTRA_INFO_OFFSET_SIZE: usize = 4;
+const IMPORT_FIELDS_SIZE: usize = 8;
+const RELOCATION_FIELDS_SIZE: usize = 5;
 const RELOCATION_FLAGS_OFFSET: usize = 4;
 const ICON_COUNT_SIZE: usize = 2;
-const EXACT_TRAILER: usize = 8; // flags and gap size before the final offset
+const EXACT_TRAILER: usize = 8;
 const EXACT_GAP_OFFSET: usize = 4;
 const MAX_EXACT_GAP: usize = 1 << 20;
 const EXACT_RELOCATIONS: u32 = 1;
-const MODULE_IAT_OFFSET: usize = 4; // after the u32 name offset
+const MODULE_IAT_OFFSET: usize = 4;
 const MODULE_HEADER_SIZE: usize = 8;
 const IMPORT_BY_NAME: u8 = 0x01;
 const IMPORT_BY_ORDINAL: u8 = 0xFF;
 const IMPORT_KERNEL32_THUNK: u8 = 0xFE;
-const ORDINAL_RECORD_SIZE: usize = 3; // tag and u16 ordinal
-const THUNK_RECORD_SIZE: usize = 5; // tag and u32 thunk
-const RELOCATION_STREAM_ORIGIN: isize = -4; // first delta counts from here
+const ORDINAL_RECORD_SIZE: usize = 3;
+const THUNK_RECORD_SIZE: usize = 5;
+const RELOCATION_STREAM_ORIGIN: isize = -4;
 const LONG_DELTA: u8 = 0xF0; // 3 or 7 byte delta
 const LONG_DELTA_HIGH_BITS: u8 = 0x0F;
 const HIGH_LIST: u8 = 2; // x86 16-bit lists after the stream
 const LOW_LIST: u8 = 4;
 const EMPTY_RELOCATION_BLOCK: [u8; 8] = [0, 0, 0, 0, 8, 0, 0, 0];
-const ORIGINAL_RVA_PREFIX: usize = 4; // kept leaf follows its original rva
+const ORIGINAL_RVA_PREFIX: usize = 4;
 const PACK_HEADER_SIZE: usize = 32;
 const FORMAT_OFFSET: usize = 5;
 const METHOD_OFFSET: usize = 6;
 const PE_FORMATS: [u8; 2] = [9, 36]; // win32/pe and win64/pe
-const CHECKSUM_START: usize = 4; // the checksum skips the magic
+const CHECKSUM_START: usize = 4;
 const CHECKSUM_MODULO: u32 = 251;
 const METHOD_NRV2B: u8 = 2;
 const METHOD_NRV2D: u8 = 5;
 const METHOD_NRV2E: u8 = 8;
 const METHOD_LZMA: u8 = 14;
 const METHODS: [u8; 4] = [METHOD_NRV2B, METHOD_NRV2D, METHOD_NRV2E, METHOD_LZMA];
-const GUARD_FUNCTION_COUNT_PE32: usize = 0x54; // inside the load config
+const GUARD_FUNCTION_COUNT_PE32: usize = 0x54;
 const GUARD_FUNCTION_COUNT_PE32_PLUS: usize = 0x88;
 const GUARD_CF_INSTRUMENTED: u32 = 0x100;
 
@@ -97,8 +97,8 @@ const X86_STUB: StubPatterns = StubPatterns {
 
 struct Stub {
     import_loop: Option<ImportLoop>,
-    recognised: bool,       // false: core loop only
-    marks_completion: bool, // upx >= 1.94 clears upx0 write flag last
+    recognised: bool,
+    marks_completion: bool,
 }
 
 struct ImportLoop {
@@ -143,7 +143,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     let version = pack_header
         .as_ref()
         .and_then(|header| header.version.clone())
-        .or_else(|| find_pack_header(file?)?.version); // header overwritten in memory
+        .or_else(|| find_pack_header(file?)?.version);
 
     let marked = first_section_write_cleared(model);
     let expects_completion_mark = stub.as_ref().is_some_and(|stub| stub.marks_completion)
@@ -194,7 +194,7 @@ fn first_section_filled(bytes: &[u8], model: &PeModel) -> bool {
             .min(bytes.len());
         bytes
             .get(start..end)
-            .is_some_and(|data| data.iter().any(|&byte| byte != 0)) // upx0 zero until stub runs
+            .is_some_and(|data| data.iter().any(|&byte| byte != 0))
     })
 }
 
@@ -708,7 +708,7 @@ fn read_extra_fields(
     Some(ExtraFields {
         import_list,
         relocations: relocations.filter(|stream| {
-            exact.is_some() || stream_end(restored, stream) == Some(stored.offset) // the trailer may be overwritten at run time
+            exact.is_some() || stream_end(restored, stream) == Some(stored.offset)
         }),
         exact,
     })
@@ -717,7 +717,7 @@ fn read_extra_fields(
 fn exact_trailer(restored: &[u8], fields_end: usize, offset_field: u32) -> Option<u32> {
     let last_whole = restored
         .len()
-        .checked_sub(fields_end.checked_add(EXACT_TRAILER + 4)?)?; // the trailer must fit
+        .checked_sub(fields_end.checked_add(EXACT_TRAILER + 4)?)?;
     (0..MAX_EXACT_GAP.min(last_whole + 1)).find_map(|gap| {
         let trailer = fields_end.checked_add(gap)?;
         let stored_gap = read_u32(restored, trailer.checked_add(EXACT_GAP_OFFSET)?).ok()? as usize;
@@ -740,7 +740,7 @@ fn walk_relocations(bytes: &[u8], start: usize) -> Option<(Vec<usize>, usize)> {
         let delta = match lead {
             0 => return Some((positions, at)),
             LONG_DELTA if bytes.get(at..at.checked_add(2)?)? == [0, 0] => {
-                let delta = read_u32(bytes, at.checked_add(2)?).ok()? as usize; // after f0 00 00
+                let delta = read_u32(bytes, at.checked_add(2)?).ok()? as usize;
                 at = at.checked_add(6)?;
                 delta
             }
@@ -798,7 +798,6 @@ fn sixteen_bit_relocations(
     Some((entries, at))
 }
 
-// relocations follow the import data
 fn stream_end(bytes: &[u8], stream: &RelocationStream) -> Option<usize> {
     let (_, end) = walk_relocations(bytes, stream.start)?;
     sixteen_bit_relocations(bytes, end, stream.flags).map(|(_, end)| end)
@@ -900,7 +899,7 @@ fn linker_order(restored: &mut [u8], start: usize, size: usize) -> bool {
     let end = start.saturating_add(size);
     let forwarders = export_forwarders(restored, start, |rva| (start..end).contains(&rva));
     if forwarders.is_empty() {
-        return false; // only forwarders move
+        return false;
     }
 
     let Some((_, block)) = linker_export_layout(restored, start, &forwarders, Some(start)) else {
@@ -994,7 +993,7 @@ fn restore_debug_directory(
         .iter()
         .filter(|entry| !is_erased(entry))
         .copied()
-        .collect::<Vec<_>>(); // upx >= 5.1 keeps cet entry
+        .collect::<Vec<_>>();
     let has_codeview = kept
         .iter()
         .any(|entry| read_u32(entry, DEBUG_TYPE_OFFSET).ok() == Some(DEBUG_TYPE_CODEVIEW));

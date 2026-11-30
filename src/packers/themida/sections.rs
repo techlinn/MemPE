@@ -103,7 +103,7 @@ pub(super) fn name(restored: &mut [u8], packed: &Packed<'_>, tables: &Tables) ->
 
         let name: &[u8] = match linked {
             Some(piece) => &piece.name,
-            None if second_code && holds(tables.entry) => b".itext", // delphi: second code section
+            None if second_code && holds(tables.entry) => b".itext",
             None if section.is_executable() => b".text",
             None if holds(tables.relocations) => b".reloc",
             None if holds(resources) => b".rsrc",
@@ -150,7 +150,7 @@ pub(super) fn drop_engine(restored: &mut Vec<u8>, packed: &Packed<'_>, report: &
         model.clear_directory(restored, IMPORT_DIRECTORY);
     }
     if in_tail(restored, BASERELOC_DIRECTORY) {
-        let _ = drop_relocation_blocks(restored, model, std::slice::from_ref(&tail)); // stub table fixes only themida's pages
+        let _ = drop_relocation_blocks(restored, model, std::slice::from_ref(&tail));
     }
     if in_tail(restored, EXCEPTION_DIRECTORY) {
         let _ = keep_unwind_within(restored, model, &packed.code);

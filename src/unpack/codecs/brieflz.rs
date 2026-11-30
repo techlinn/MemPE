@@ -2,7 +2,7 @@ use super::bitstream::{Bits, WordTags};
 use super::{DecodeError, Decoded};
 use super::{copy_match, declares_size, output_buffer};
 
-const HEADER: usize = 4; // the unpacked size
+const UNPACKED_SIZE_HEADER: usize = 4;
 const MIN_LENGTH: u32 = 2;
 const OFFSET_BIAS: u32 = 2;
 
@@ -12,7 +12,7 @@ pub(crate) fn decompress(source: &[u8], size: usize) -> Decoded<Vec<u8>> {
         return Ok(Vec::new());
     }
 
-    let mut bits = WordTags::new(source, HEADER);
+    let mut bits = WordTags::new(source, UNPACKED_SIZE_HEADER);
     let mut output = output_buffer(size)?;
     output.push(bits.byte()?);
 

@@ -14,11 +14,11 @@ use crate::unpack::tables::{
 };
 use crate::unpack::{PackerReport, Part};
 
-const MIN_VARIETY: f64 = 0.75; // share of distinct values random bytes hold
+const MIN_VARIETY: f64 = 0.75;
 const STRAY_ZEROS: usize = 2;
-const ZERO_SPACING: usize = 32; // zero density: fill vs data
+const ZERO_SPACING: usize = 32;
 const TAIL: usize = 8;
-const TAIL_PADDING: usize = 2; // 00 or ff bytes that end the wipe
+const TAIL_PADDING: usize = 2;
 const GUARD_FLAGS_LEN: usize = 4;
 const LEFT: &str = "left_moved";
 const FOUND_BY_WIPE: &str = "wiped_run_fits";
@@ -52,7 +52,7 @@ impl WipedTables<'_> {
     }
 
     fn restore_load_config(&self, restored: &mut Vec<u8>) -> Option<LoadConfig> {
-        let mut attempt = restored.clone(); // a refusal half way leaves no edits
+        let mut attempt = restored.clone();
         let config = self.place_load_config(&mut attempt)?;
 
         *restored = attempt;
@@ -127,7 +127,6 @@ impl WipedTables<'_> {
         !rest.is_empty() && wiped(&rest)
     }
 
-    // true when the guard check pointer could not be returned
     fn guard_check_left_in_block(&self, restored: &[u8], config: &mut [u8]) -> bool {
         let kind = self.model.kind;
         let field = match kind {

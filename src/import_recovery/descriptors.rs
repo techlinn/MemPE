@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use super::{
     ImportPlan, ImportScan, ImportSource, MAX_IMPORTS, Reference, count_until_zero, read_pointer,
@@ -31,10 +32,112 @@ pub(super) fn existing_thunk_slots(
     slots
 }
 
+pub(super) fn used_by_program(
+    memory: &[u8],
+    declared: DescriptorTable,
+    program_uses: &BTreeMap<u32, Reference>,
+    stub_uses: &BTreeSet<u32>,
+    width: usize,
+    plan: &mut ImportPlan,
+) -> DescriptorTable {
+    let image = 0..memory.len();
+    let mut budget = MAX_IMPORTS;
+    let starts: BTreeSet<u32> = declared
+        .kept
+        .as_chunks::<IMPORT_DESCRIPTOR_SIZE>()
+        .0
+        .iter()
+        .filter_map(|descriptor| read_u32(descriptor, IMPORT_IAT_OFFSET))
+        .chain(
+            declared
+                .rejected
+                .iter()
+                .map(|rejected| rejected.first_thunk),
+        )
+        .collect();
+    let kept: Vec<_> = declared
+        .kept
+        .as_chunks::<IMPORT_DESCRIPTOR_SIZE>()
+        .0
+        .iter()
+        .map(|descriptor| {
+            let first = read_u32(descriptor, IMPORT_IAT_OFFSET).unwrap_or(0);
+            (
+                *descriptor,
+                thunk_run(memory, first, width, &image, &starts, &mut budget),
+            )
+        })
+        .collect();
+    let rejected: Vec<_> = declared
+        .rejected
+        .into_iter()
+        .map(|rejected| {
+            let slots = thunk_run(
+                memory,
+                rejected.first_thunk,
+                width,
+                &image,
+                &starts,
+                &mut budget,
+            );
+            (rejected, slots)
+        })
+        .collect();
+
+    let mut keeps = |slots: BTreeSet<u32>| {
+        let stub_only = !slots.is_disjoint(stub_uses)
+            && !slots.iter().any(|slot| program_uses.contains_key(slot));
+        if stub_only {
+            plan.loader_slots.extend(slots);
+        }
+        !stub_only
+    };
+
+    let mut table = DescriptorTable::default();
+    for (descriptor, slots) in kept {
+        if keeps(slots) {
+            table.kept.extend_from_slice(&descriptor);
+        }
+    }
+    for (rejected, slots) in rejected {
+        if keeps(slots) {
+            table.rejected.push(rejected);
+        }
+    }
+
+    table
+}
+
+fn thunk_run(
+    memory: &[u8],
+    first: u32,
+    width: usize,
+    bounds: &Range<usize>,
+    starts: &BTreeSet<u32>,
+    budget: &mut usize,
+) -> BTreeSet<u32> {
+    let mut slots = BTreeSet::new();
+    let mut at = first as usize;
+    while *budget > 0 && bounds.contains(&at) {
+        let (Some(value), Ok(slot)) = (read_pointer(memory, at, width), u32::try_from(at)) else {
+            break;
+        };
+        if value == 0 || (slot != first && starts.contains(&slot)) {
+            break;
+        }
+
+        *budget -= 1;
+        slots.insert(slot);
+        at = at.saturating_add(width);
+    }
+    slots
+}
+
 #[derive(Default)]
 pub(super) struct DescriptorTable {
     pub(super) kept: Vec<u8>,
     pub(super) rejected: Vec<Rejected>,
+    pub(super) stub_slots: BTreeSet<u32>,
 }
 
 pub(super) struct Rejected {
@@ -76,13 +179,39 @@ pub(super) fn rescan_rejected(
     }
 }
 
-pub(super) fn read_descriptors(image: &PeImage<'_>, exports: &ExportIndex) -> DescriptorTable {
+pub(super) fn read_descriptors(
+    image: &PeImage<'_>,
+    exports: &ExportIndex,
+    stub: &[Range<usize>],
+) -> DescriptorTable {
     let memory = image.bytes();
     let model = image.model();
     let mut table = DescriptorTable::default();
     let mut budget = MAX_IMPORTS;
 
+    let starts: BTreeSet<u32> = image
+        .import_descriptors()
+        .map(|descriptor| descriptor.iat)
+        .collect();
+    let mut stub_budget = MAX_IMPORTS;
     for descriptor in image.import_descriptors() {
+        let in_stub = stub
+            .iter()
+            .find(|range| range.contains(&(descriptor.iat as usize)));
+        if let Some(range) = in_stub {
+            let width = model.kind.pointer_width();
+            let slots = thunk_run(
+                memory,
+                descriptor.iat,
+                width,
+                range,
+                &starts,
+                &mut stub_budget,
+            );
+            table.stub_slots.extend(slots);
+            continue;
+        }
+
         let named = read_printable_name(memory, descriptor.name as usize).is_some();
         let valid =
             thunk_table_length(memory, model.kind, exports, &descriptor, &mut budget).is_some();
@@ -109,8 +238,8 @@ fn thunk_table_length(
     descriptor: &ImportDescriptor,
     budget: &mut usize,
 ) -> Option<usize> {
-    let bound = descriptor.lookup == 0; // the loader overwrote the only table
-    let table = match bound {
+    let iat_only = descriptor.lookup == 0;
+    let table = match iat_only {
         true => descriptor.iat,
         false => descriptor.lookup,
     } as usize;
@@ -127,8 +256,8 @@ fn thunk_table_length(
 
         if value as u64 & kind.ordinal_flag() == 0 {
             read_printable_name(memory, value.checked_add(HINT_SIZE)?)?;
-        } else if bound && exports.covers(value) {
-            return None; // a resolved address in the upper half, not an ordinal
+        } else if iat_only && exports.covers(value) {
+            return None;
         }
     }
 
@@ -138,6 +267,7 @@ fn thunk_table_length(
 pub(super) fn scan_for_orphaned_descriptors(
     image: &PeImage<'_>,
     exports: &ExportIndex,
+    stub: &[Range<usize>],
 ) -> OrphanScan {
     let memory = image.bytes();
     let model = image.model();
@@ -158,6 +288,11 @@ pub(super) fn scan_for_orphaned_descriptors(
                 return found;
             }
 
+            if stub.iter().any(|range| range.contains(&offset)) {
+                offset = offset.saturating_add(DESCRIPTOR_SCAN_STEP);
+                continue;
+            }
+
             let granted = MAX_IMPORTS.min(thunks_left);
             let mut budget = granted;
             let table = try_descriptor_array(memory, model.kind, exports, offset, &mut budget);
@@ -172,7 +307,7 @@ pub(super) fn scan_for_orphaned_descriptors(
                 None => DESCRIPTOR_SCAN_STEP,
             };
             if found.tables.len() > 1 {
-                return found; // two tables already mean refusal
+                return found;
             }
 
             offset = offset.saturating_add(step);

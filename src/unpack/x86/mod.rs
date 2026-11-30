@@ -6,6 +6,7 @@ mod context_save;
 mod emulator;
 mod execute;
 pub(crate) mod opcodes;
+mod run_loop;
 mod sse;
 mod step_budget;
 mod stub_runner;

@@ -7,14 +7,14 @@ use crate::pe::PeKind;
 use crate::{AppError, AppResult};
 
 const TEB_PEB: usize = 0x60;
-const WOW64_TEB: usize = 0x2000; // 32-bit teb follows the 64-bit one
+const WOW64_TEB_OFFSET: usize = 0x2000;
 const WOW64_TEB_PEB: usize = 0x30;
 const BEING_DEBUGGED: usize = 2;
 const PEB_GLOBAL_FLAGS: usize = 0xBC;
 const PEB32_GLOBAL_FLAGS: usize = 0x68;
 const PEB_SHIM_DATA: usize = 0x2D8;
 const PEB32_SHIM_DATA: usize = 0x1E8;
-const DEBUG_HEAP_FLAGS: u32 = 0x70; // set when started under a debugger
+const DEBUG_HEAP_FLAGS: u32 = 0x70;
 const DEBUG_PORT: u64 = 0x07;
 const DEBUG_OBJECT_HANDLE: u64 = 0x1E;
 const DEBUG_FLAGS: u64 = 0x1F;
@@ -23,7 +23,7 @@ const NO_DEBUG_INHERIT: u32 = 1;
 const DEP_OFF: u32 = 0x32; // execute enabled, handlers on any page
 const PORT_NOT_SET: u64 = 0xC000_0353;
 const POINTER_ANSWER_BYTES: usize = 8;
-const THREAD_HIDE_FROM_DEBUGGER: u64 = 0x11; // thread info class
+const THREAD_HIDE_FROM_DEBUGGER: u64 = 0x11;
 const CREATE_FLAGS: usize = 0x38; // seventh argument of NtCreateThreadEx
 const CREATE_HIDDEN: usize = 0x04;
 
@@ -89,7 +89,7 @@ pub(super) fn after(
                         false,
                         DUPLICATE_CLOSE_SOURCE,
                     )
-                }; // the query opened a handle
+                };
             }
 
             registers.set_result(PORT_NOT_SET);
@@ -137,7 +137,6 @@ pub(super) fn clear_debug_heap_flags(process: HANDLE, teb: usize, kind: PeKind) 
     Ok(())
 }
 
-// shims move iat slots into apphelp's dlls
 pub(super) fn drop_compatibility_shims(process: HANDLE, teb: usize, kind: PeKind) -> AppResult<()> {
     for (peb, peb_kind) in pebs(process, teb, kind)? {
         let field = match peb_kind {
@@ -161,8 +160,12 @@ fn pebs(process: HANDLE, teb: usize, kind: PeKind) -> AppResult<Vec<(usize, PeKi
     let mut pebs = vec![(native, PeKind::Pe32Plus)];
 
     if kind == PeKind::Pe32 {
-        let wow64 = read_pointer(process, teb + WOW64_TEB + WOW64_TEB_PEB, PeKind::Pe32)
-            .ok_or_else(not_hidden)?;
+        let wow64 = read_pointer(
+            process,
+            teb + WOW64_TEB_OFFSET + WOW64_TEB_PEB,
+            PeKind::Pe32,
+        )
+        .ok_or_else(not_hidden)?;
         pebs.push((wow64, PeKind::Pe32));
     }
 

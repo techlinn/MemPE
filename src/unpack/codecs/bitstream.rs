@@ -81,7 +81,7 @@ impl Bits for ByteTags<'_> {
         if self.tag == 0 {
             let byte = self.byte()?;
             bit = u32::from(byte >> 7);
-            self.tag = (byte << 1) | 1; // sentinel bit marks the refill
+            self.tag = (byte << 1) | 1;
         }
 
         Ok(bit)

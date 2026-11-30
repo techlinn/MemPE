@@ -44,11 +44,11 @@ pub(super) const DIRECTIONS: [(Code, Code); 36] = {
         (Mov_rm32_r32, Mov_r32_rm32),
         (Mov_rm64_r64, Mov_r64_rm64),
     ]
-}; // reg-reg: both directions, compiler picks one
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Op {
-    Add = 0, // row index in DIRECTIONS
+    Add = 0,
     Or = 1,
     Adc = 2,
     Sbb = 3,
@@ -100,7 +100,7 @@ pub(super) fn register(index: usize, size: usize, bits: u32) -> Option<Register>
         4 => Register::EAX + index,
         2 => Register::AX + index,
         1 if index < 4 => Register::AL + index,
-        1 if bits == 64 => Register::SPL + (index - 4), // rex: ah..bh become spl..dil
+        1 if bits == 64 => Register::SPL + (index - 4),
         _ => return None,
     })
 }
@@ -116,7 +116,7 @@ fn binary_code(op: Op, size: usize, form: Form) -> Option<Code> {
 fn immediate_code(op: Op, size: usize, short: bool, register: bool) -> Option<Code> {
     use Code::*;
     let codes: [Code; 4] = match (op, short) {
-        (Op::Mov, _) if register => [Mov_r8_imm8, Mov_r16_imm16, Mov_r32_imm32, Mov_rm64_imm32], // b8+r
+        (Op::Mov, _) if register => [Mov_r8_imm8, Mov_r16_imm16, Mov_r32_imm32, Mov_rm64_imm32],
         (Op::Mov, _) => [Mov_rm8_imm8, Mov_rm16_imm16, Mov_rm32_imm32, Mov_rm64_imm32],
         (Op::Add, true) => [Add_rm8_imm8, Add_rm16_imm8, Add_rm32_imm8, Add_rm64_imm8],
         (Op::Add, false) => [Add_rm8_imm8, Add_rm16_imm16, Add_rm32_imm32, Add_rm64_imm32],
@@ -160,7 +160,7 @@ pub(super) fn register_register(
     src: usize,
     size: usize,
 ) -> Option<Instruction> {
-    let code = binary_code(op, size, Form::FromMemoryOrRegister)?; // Style settles the direction
+    let code = binary_code(op, size, Form::FromMemoryOrRegister)?;
     Instruction::with2(
         code,
         register(dest, size, bits)?,
@@ -204,7 +204,7 @@ pub(super) fn register_immediate(
     let value = immediate_operand(size, value)?;
     let short = i8::try_from(value).is_ok();
     let code = match accumulator_code(op, size) {
-        Some(code) if dest == ACCUMULATOR && (size == 1 || !short) => code, // accumulator form
+        Some(code) if dest == ACCUMULATOR && (size == 1 || !short) => code,
         _ => immediate_code(op, size, short, true)?,
     };
     Instruction::with2(code, reg, value).ok()
@@ -236,7 +236,7 @@ fn immediate_operand(size: usize, value: i64) -> Option<i32> {
         1 => i8::try_from(value).is_ok() || u8::try_from(value).is_ok(),
         2 => i16::try_from(value).is_ok() || u16::try_from(value).is_ok(),
         4 => i32::try_from(value).is_ok() || u32::try_from(value).is_ok(),
-        _ => i32::try_from(value).is_ok(), // imm32 sign-extended on x64
+        _ => i32::try_from(value).is_ok(),
     };
     fits.then(|| sign_extend(value as u64, size.min(4)) as i32)
 }
@@ -248,7 +248,7 @@ pub(super) fn unary_register(
     size: usize,
 ) -> Option<Instruction> {
     let code = match (bits, size, mnemonic) {
-        (32, 4, Mnemonic::Inc) => Code::Inc_r32, // one-byte 40+r, gone on x64
+        (32, 4, Mnemonic::Inc) => Code::Inc_r32,
         (32, 4, Mnemonic::Dec) => Code::Dec_r32,
         _ => unary_code(mnemonic, size)?,
     };

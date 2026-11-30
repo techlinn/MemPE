@@ -1,5 +1,5 @@
 use std::fmt::{Arguments, Display};
-use std::io::{IsTerminal, Write, stderr, stdin, stdout}; // writeln: a closed pipe must not panic
+use std::io::{IsTerminal, Write, stderr, stdin, stdout};
 
 use windows::Win32::System::Console::{
     ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetConsoleProcessList, GetStdHandle,
@@ -96,7 +96,7 @@ impl Console {
 
     pub(crate) fn hold_if_alone(&self) {
         let mut processes = [0u32; 2];
-        let alone = unsafe { GetConsoleProcessList(&mut processes) } == 1; // own console: the window closes with mempe
+        let alone = unsafe { GetConsoleProcessList(&mut processes) } == 1;
         if alone && stdin().is_terminal() {
             let _ = writeln!(stdout(), "\nPress Enter to close");
             let _ = stdin().read_line(&mut String::new());
@@ -140,7 +140,7 @@ impl Console {
 fn printable(message: impl Display) -> String {
     message
         .to_string()
-        .replace(|c: char| c.is_control() && c != '\n' && c != '\t', "?") // the target's text: no escape sequences
+        .replace(|c: char| c.is_control() && c != '\n' && c != '\t', "?")
 }
 
 fn enable_color(handle_name: windows::Win32::System::Console::STD_HANDLE) -> bool {

@@ -4,14 +4,14 @@ use super::{copy_match, declares_size, output_buffer};
 
 pub(crate) const MAGIC: &[u8; 2] = b"JC";
 const SIZE_OFFSET: usize = 2;
-const HEADER: usize = 10; // magic, unpacked size and checksum
+const HEADER: usize = 10;
 const DEFAULT_BITS: u32 = 8;
 const REPEAT_OFFSET: u32 = 2;
 const SHORT_OFFSET_BITS: u32 = 7;
 const SHORT_LENGTH_BITS: u32 = 2;
 const SHORT_MIN_LENGTH: u32 = 2;
 const NEAR_OFFSET_BITS: u32 = 4;
-const ZERO_BYTE: u32 = 1; // a near offset of one writes a zero
+const ZERO_BYTE: u32 = 1;
 const RAW_RUN: usize = 256;
 const SMALL_LITERAL_BITS: u32 = 7;
 const LENGTH_BONUSES: [(u32, u32); 4] = [(0x10000, 3), (0x37FF, 2), (0x27F, 1), (0x80, 0)];
@@ -127,6 +127,5 @@ fn copy_raw_runs(bits: &mut WordTags<'_>, output: &mut Vec<u8>, size: usize) -> 
 }
 
 fn eight_bits(bits: &mut WordTags<'_>) -> Decoded<u8> {
-    // from the bit stream, unlike bits.byte()
     u8::try_from(bits.number(DEFAULT_BITS)?).map_err(|_| DecodeError::Corrupt)
 }

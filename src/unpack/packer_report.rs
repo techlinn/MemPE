@@ -14,6 +14,7 @@ pub(crate) enum PackerId {
     WinLicense,
     VmProtect,
     CodeVirtualizer,
+    Unidentified,
 }
 
 impl PackerId {
@@ -29,6 +30,7 @@ impl PackerId {
             Self::WinLicense => "winlicense",
             Self::VmProtect => "vmprotect",
             Self::CodeVirtualizer => "code_virtualizer",
+            Self::Unidentified => "none",
         }
     }
 }
@@ -46,6 +48,7 @@ impl Display for PackerId {
             Self::WinLicense => "WinLicense",
             Self::VmProtect => "VMProtect",
             Self::CodeVirtualizer => "Code Virtualizer",
+            Self::Unidentified => "no packer",
         })
     }
 }
@@ -134,7 +137,7 @@ impl Part {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum State {
     Restored,
-    Inferred, // worked out from evidence, not read back from the packer
+    Inferred,
     Failed,
     Lost,
 }
@@ -172,7 +175,7 @@ pub(crate) struct PackerReport {
     pub(crate) version: Option<String>,
     findings: Vec<Finding>,
     pub(crate) facts: Vec<(&'static str, String)>,
-    pub(crate) evidence: Vec<&'static str>, // what recognised the packer
+    pub(crate) evidence: Vec<&'static str>,
 }
 
 impl PackerReport {

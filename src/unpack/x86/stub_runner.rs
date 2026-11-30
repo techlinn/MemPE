@@ -8,6 +8,7 @@ use super::emulator::{
     Cpu, Gpr, R8, R9, R10, R11, RAX, RBP, RCX, RDX, RSP, SEEDS, X64_ARGUMENTS, agreed, exec_bases,
     frame_mark, mask, overlaps,
 };
+use super::run_loop::{Moment, Next, again_or_stop};
 use super::step_budget;
 use crate::pe::process_memory::ProcessMemory;
 
@@ -47,12 +48,12 @@ pub(crate) struct HiddenValue {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Landing {
     pub(crate) address: u64,
-    pub(crate) balanced: bool, // jumped to, not called
+    pub(crate) balanced: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Argument {
-    Callers(usize), // passed on from the caller's own arguments
+    Callers(usize),
     Value(u64),
     Varies,
 }
@@ -129,7 +130,6 @@ impl StubRunner<'_> {
         agreed(self.each_seed(&run))
     }
 
-    // lazy, a failing seed skips the rest
     fn each_seed<'s, T: 's>(
         &'s self,
         run: &'s dyn Fn(&mut Cpu<'_>, u64) -> Option<T>,
@@ -164,31 +164,32 @@ impl Cpu<'_> {
         let mut decoys = 0;
         self.rip = start;
 
-        for _ in 0..WRAPPER_BUDGET {
-            if !self.in_image(self.rip) {
-                if self.gpr[RSP] == frame {
-                    return self
-                        .only_scratch_changed(&seeds)
-                        .then_some(WrapperLeadsTo::Api(self.rip));
+        self.drive(WRAPPER_BUDGET, |cpu, moment| match moment {
+            Moment::Fetch if !cpu.in_image(cpu.rip) => {
+                if cpu.gpr[RSP] == frame {
+                    return Next::Stop(
+                        cpu.only_scratch_changed(&seeds)
+                            .then_some(WrapperLeadsTo::Api(cpu.rip)),
+                    );
                 }
 
                 decoys += 1;
                 if decoys > MAX_API_CALLS {
-                    return None;
+                    return Next::Stop(None);
                 }
-                self.skip_api_call(frame)?; // decoy call
-                continue;
+                again_or_stop(cpu.skip_api_call(frame))
             }
-
-            let insn = self.fetch()?;
-            let spinlock = insn.has_lock_prefix() && insn.mnemonic() == Mnemonic::Cmpxchg;
-            if spinlock && packer.contains(&insn.ip()) {
-                return Some(WrapperLeadsTo::VirtualMachine); // vm entry spinlock
+            Moment::Decoded(insn) => {
+                let spinlock = insn.has_lock_prefix() && insn.mnemonic() == Mnemonic::Cmpxchg;
+                match spinlock && packer.contains(&insn.ip()) {
+                    true => Next::Stop(Some(WrapperLeadsTo::VirtualMachine)),
+                    false => Next::Go,
+                }
             }
-            self.step(&insn)?;
-        }
-
-        None
+            _ => Next::Go,
+        })
+        .ok()
+        .flatten()
     }
 
     fn wrapped_call(&mut self, start: u64, back: u64, seed: u64) -> Option<WrappedCall> {
@@ -206,7 +207,7 @@ impl Cpu<'_> {
         };
         self.pass_call_arguments(frame, &callers)?;
         let argument = |value: u64| {
-            let passed = |mark: &u64| *mark == value || mask(*mark, 4) == value; // a 32-bit argument zero-extends
+            let passed = |mark: &u64| *mark == value || mask(*mark, 4) == value;
             match callers.iter().position(passed) {
                 Some(index) => Argument::Callers(index),
                 None => Argument::Value(mask(value, width as usize)),
@@ -215,43 +216,62 @@ impl Cpu<'_> {
 
         let mut answered: Vec<(u64, u64, Vec<Argument>)> = Vec::new();
         self.rip = start;
-        for _ in 0..VM_BUDGET {
-            if self.rip == back {
-                let result = mask(self.gpr[RAX], width as usize);
-                let (api, _, arguments) = answered
-                    .into_iter()
-                    .find(|(_, answer, _)| *answer == result)?;
-                return Some(WrappedCall { api, arguments });
+        self.drive(VM_BUDGET, |cpu, moment| {
+            if !matches!(moment, Moment::Fetch) {
+                return Next::Go;
             }
 
-            if !self.in_image(self.rip) {
-                let sp = self.gpr[RSP];
-                let arguments: Vec<Argument> = match self.bits {
-                    64 => X64_ARGUMENTS.map(|reg| argument(self.gpr[reg])).to_vec(),
-                    _ => (1..=WRAPPED_ARGUMENTS as u64)
-                        .map(|slot| Some(argument(self.mem(sp + slot * width, width as usize)?)))
-                        .collect::<Option<_>>()?,
-                };
-                if sp >= frame {
-                    return Some(WrappedCall {
-                        api: self.rip,
-                        arguments,
-                    }); // jumped to on the caller's frame
-                }
-
-                let result = self.fresh_buffer()?;
-                answered.push((self.rip, mask(result, width as usize), arguments));
-                if answered.len() > MAX_VM_API_CALLS {
-                    return None;
-                }
-                self.skip_api_call_returning(frame, result)?;
-                continue;
+            if cpu.rip == back {
+                let result = mask(cpu.gpr[RAX], width as usize);
+                let call = answered
+                    .iter()
+                    .find(|(_, answer, _)| *answer == result)
+                    .map(|(api, _, arguments)| WrappedCall {
+                        api: *api,
+                        arguments: arguments.clone(),
+                    });
+                return Next::Stop(call);
+            }
+            if cpu.in_image(cpu.rip) {
+                return Next::Go;
             }
 
-            let insn = self.fetch()?;
-            self.step(&insn)?;
+            let sp = cpu.gpr[RSP];
+            let Some(arguments) = cpu.passed_arguments(sp, &argument) else {
+                return Next::Stop(None);
+            };
+            if sp >= frame {
+                return Next::Stop(Some(WrappedCall {
+                    api: cpu.rip,
+                    arguments,
+                }));
+            }
+
+            let Some(result) = cpu.fresh_buffer() else {
+                return Next::Stop(None);
+            };
+            answered.push((cpu.rip, mask(result, width as usize), arguments));
+            if answered.len() > MAX_VM_API_CALLS {
+                return Next::Stop(None);
+            }
+            again_or_stop(cpu.skip_api_call_returning(frame, result))
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn passed_arguments(
+        &self,
+        sp: u64,
+        argument: &dyn Fn(u64) -> Argument,
+    ) -> Option<Vec<Argument>> {
+        let width = u64::from(self.bits / 8);
+        match self.bits {
+            64 => Some(X64_ARGUMENTS.map(|reg| argument(self.gpr[reg])).to_vec()),
+            _ => (1..=WRAPPED_ARGUMENTS as u64)
+                .map(|slot| Some(argument(self.mem(sp + slot * width, width as usize)?)))
+                .collect(),
         }
-        None
     }
 
     fn through_vm(&mut self, start: u64, seed: u64) -> Option<u64> {
@@ -260,44 +280,47 @@ impl Cpu<'_> {
         let frame = self.gpr[RSP];
         let argument = frame_mark(seed, 1, self.bits);
         if self.bits == 32 {
-            self.write_mem(frame.checked_add(width)?, width as usize, argument)?; // the caller's first argument
+            self.write_mem(frame.checked_add(width)?, width as usize, argument)?;
         }
         let first_register = self.gpr[RCX];
         let mut api_calls = 0;
         self.rip = start;
 
-        for _ in 0..VM_BUDGET {
-            if !self.in_image(self.rip) {
-                if self.gpr[RSP] == frame {
-                    return self.only_scratch_changed(&seeds).then_some(self.rip);
-                }
-
-                let sp = self.gpr[RSP];
-                let passes_argument = match self.bits {
-                    32 => self.mem(sp.checked_add(width)?, width as usize) == Some(argument),
-                    _ => passes_low_half(self.gpr[RCX], first_register),
-                };
-                let called = self
-                    .mem(sp, width as usize)
-                    .is_some_and(|back| self.in_image(back));
-                if called && passes_argument {
-                    return Some(self.rip); // the vm calls it with the caller's own argument
-                }
-
-                api_calls += 1;
-                if api_calls > MAX_VM_API_CALLS {
-                    return None;
-                }
-                let result = self.fresh_buffer()?; // non-zero for a flag, usable memory for an allocation
-                self.skip_api_call_returning(frame, result)?;
-                continue;
+        self.drive(VM_BUDGET, |cpu, moment| {
+            if !matches!(moment, Moment::Fetch) || cpu.in_image(cpu.rip) {
+                return Next::Go;
+            }
+            if cpu.gpr[RSP] == frame {
+                return Next::Stop(cpu.only_scratch_changed(&seeds).then_some(cpu.rip));
             }
 
-            let insn = self.fetch()?;
-            self.step(&insn)?;
-        }
+            let sp = cpu.gpr[RSP];
+            let passes_argument = match cpu.bits {
+                32 => {
+                    sp.checked_add(width)
+                        .and_then(|at| cpu.mem(at, width as usize))
+                        == Some(argument)
+                }
+                _ => passes_low_half(cpu.gpr[RCX], first_register),
+            };
+            let called = cpu
+                .mem(sp, width as usize)
+                .is_some_and(|back| cpu.in_image(back));
+            if called && passes_argument {
+                return Next::Stop(Some(cpu.rip));
+            }
 
-        None
+            api_calls += 1;
+            if api_calls > MAX_VM_API_CALLS {
+                return Next::Stop(None);
+            }
+            let Some(result) = cpu.fresh_buffer() else {
+                return Next::Stop(None);
+            };
+            again_or_stop(cpu.skip_api_call_returning(frame, result))
+        })
+        .ok()
+        .flatten()
     }
 
     fn virtualized_calls(
@@ -308,78 +331,77 @@ impl Cpu<'_> {
     ) -> Option<BTreeSet<u64>> {
         self.poison_registers(seed);
         let frame = self.gpr[RSP];
-        self.gpr[RBP] = frame.checked_add(LOCALS_SPACE)?; // mid function locals
+        self.gpr[RBP] = frame.checked_add(LOCALS_SPACE)?;
         let mut apis = BTreeSet::new();
         self.rip = start;
 
-        for _ in 0..VIRTUALIZED_BUDGET {
-            let outside = !self.in_image(self.rip);
-            let sp = self.gpr[RSP];
+        self.drive(VIRTUALIZED_BUDGET, |cpu, moment| {
+            if !matches!(moment, Moment::Fetch) {
+                return Next::Go;
+            }
+
+            let outside = !cpu.in_image(cpu.rip);
+            let sp = cpu.gpr[RSP];
             if outside && sp > frame {
-                return Some(apis); // the function the region ends in returned to its caller
+                return Next::Stop(Some(std::mem::take(&mut apis)));
             }
-
             if outside {
-                apis.insert(self.rip);
+                apis.insert(cpu.rip);
                 if apis.len() > MAX_VM_API_CALLS {
-                    return None;
+                    return Next::Stop(None);
                 }
-
-                let result = self.fresh_buffer()?;
-                self.skip_api_call_returning(frame, result)?;
-                continue;
+                let Some(result) = cpu.fresh_buffer() else {
+                    return Next::Stop(None);
+                };
+                return again_or_stop(cpu.skip_api_call_returning(frame, result));
             }
 
-            if !packer.contains(&self.rip) && sp == frame {
-                return Some(apis);
+            match !packer.contains(&cpu.rip) && sp == frame {
+                true => Next::Stop(Some(std::mem::take(&mut apis))),
+                false => Next::Go,
             }
-
-            let insn = self.fetch()?;
-            self.step(&insn)?;
-        }
-
-        None
+        })
+        .ok()
+        .flatten()
     }
 
     fn stub_value(&mut self, site: u64, back: u64, seed: u64) -> Option<HiddenValue> {
-        let width = u64::from(self.bits / 8);
         let seeds = self.poison_registers(seed);
         let frame = self.gpr[RSP];
         self.rip = site;
 
-        for _ in 0..VM_BUDGET {
-            if self.rip == back {
-                let changed: Vec<usize> = self.changed(&seeds).collect();
-                let (value, handover) = match changed[..] {
-                    [] if self.gpr[RSP] == frame.checked_sub(width)? => {
-                        (self.mem(self.gpr[RSP], width as usize)?, Handover::Pushed)
-                    }
-                    [only] if self.gpr[RSP] == frame => (
-                        mask(self.gpr[only], width as usize),
-                        Handover::Register(Gpr(u8::try_from(only).ok()?)),
-                    ),
-                    _ => return None,
-                };
+        self.drive(VM_BUDGET, |cpu, moment| match moment {
+            Moment::Fetch if cpu.rip == back => Next::Stop(cpu.hidden_value(frame, &seeds)),
+            Moment::Fetch if !cpu.in_image(cpu.rip) => Next::Stop(None),
+            _ => Next::Go,
+        })
+        .ok()
+        .flatten()
+    }
 
-                let data = (value..)
-                    .take(MAX_STUB_DATA)
-                    .map_while(|at| self.read_byte(at))
-                    .collect();
-                return Some(HiddenValue {
-                    handover,
-                    value,
-                    data,
-                });
+    fn hidden_value(&self, frame: u64, seeds: &[u64; 16]) -> Option<HiddenValue> {
+        let width = u64::from(self.bits / 8);
+        let changed: Vec<usize> = self.changed(seeds).collect();
+        let (value, handover) = match changed[..] {
+            [] if self.gpr[RSP] == frame.checked_sub(width)? => {
+                (self.mem(self.gpr[RSP], width as usize)?, Handover::Pushed)
             }
-            if !self.in_image(self.rip) {
-                return None;
-            }
+            [only] if self.gpr[RSP] == frame => (
+                mask(self.gpr[only], width as usize),
+                Handover::Register(Gpr(u8::try_from(only).ok()?)),
+            ),
+            _ => return None,
+        };
 
-            let insn = self.fetch()?;
-            self.step(&insn)?;
-        }
-
-        None
+        let data = (value..)
+            .take(MAX_STUB_DATA)
+            .map_while(|at| self.read_byte(at))
+            .collect();
+        Some(HiddenValue {
+            handover,
+            value,
+            data,
+        })
     }
 
     fn landings(
@@ -392,7 +414,7 @@ impl Cpu<'_> {
     ) -> Option<Vec<Landing>> {
         self.poison_registers(seed);
         let frame = self.gpr[RSP];
-        self.gpr[RBP] = frame.checked_add(LOCALS_SPACE)?; // mid function locals
+        self.gpr[RBP] = frame.checked_add(LOCALS_SPACE)?;
         self.pass_call_arguments(frame, arguments)?;
         let mut found = Vec::new();
         let mut calls = CallStack::default();
@@ -400,42 +422,46 @@ impl Cpu<'_> {
         let mut api_calls = 0;
         self.rip = start;
 
-        for _ in 0..VM_BUDGET {
-            if !self.in_image(self.rip) {
+        self.drive(VM_BUDGET, |cpu, moment| match moment {
+            Moment::Fetch if !cpu.in_image(cpu.rip) => {
                 api_calls += 1;
                 if api_calls > MAX_API_CALLS {
-                    return None;
+                    return Next::Stop(None);
                 }
-                self.skip_api_call(frame)?;
-                continue;
+                again_or_stop(cpu.skip_api_call(frame))
             }
-
-            let here = native.iter().any(|range| range.contains(&self.rip));
-            if here && !inside && !calls.unwind_to(self.rip, self.gpr[RSP]) {
-                found.push(Landing {
-                    address: self.rip,
-                    balanced: self.gpr[RSP] == frame,
-                });
-                if enough(&found) {
-                    return Some(found);
+            Moment::Fetch => {
+                let here = native.iter().any(|range| range.contains(&cpu.rip));
+                if here && !inside && !calls.unwind_to(cpu.rip, cpu.gpr[RSP]) {
+                    found.push(Landing {
+                        address: cpu.rip,
+                        balanced: cpu.gpr[RSP] == frame,
+                    });
+                    if enough(&found) {
+                        return Next::Stop(Some(std::mem::take(&mut found)));
+                    }
                 }
+                inside = here;
+                Next::Go
             }
-            inside = here;
-
-            let insn = self.fetch()?;
-            let sp = self.gpr[RSP];
-            self.step(&insn)?;
-
-            match insn.mnemonic() {
-                Mnemonic::Call if here => calls.push(insn.next_ip(), sp)?,
-                Mnemonic::Ret if here => {
-                    calls.unwind_to(self.rip, self.gpr[RSP]);
+            Moment::Decoded(_) => Next::Go,
+            Moment::Stepped(insn, sp) => {
+                match insn.mnemonic() {
+                    Mnemonic::Call if inside => {
+                        if calls.push(insn.next_ip(), sp).is_none() {
+                            return Next::Stop(None);
+                        }
+                    }
+                    Mnemonic::Ret if inside => {
+                        calls.unwind_to(cpu.rip, cpu.gpr[RSP]);
+                    }
+                    _ => {}
                 }
-                _ => {}
+                Next::Go
             }
-        }
-
-        None
+        })
+        .ok()
+        .flatten()
     }
 
     fn pass_call_arguments(&mut self, frame: u64, arguments: &[u64]) -> Option<()> {
@@ -458,32 +484,37 @@ impl Cpu<'_> {
         let seeds = self.poison_registers(seed);
         let frame = self.gpr[RSP];
         let mut calls = CallStack::default();
+        let mut first = true;
         self.rip = start;
 
-        for step in 0..TRAMPOLINE_BUDGET {
-            if step > 0 && !packer.contains(&self.rip) {
-                return None; // vm, not trampoline
+        self.drive(TRAMPOLINE_BUDGET, |cpu, moment| match moment {
+            Moment::Fetch if !std::mem::take(&mut first) && !packer.contains(&cpu.rip) => {
+                Next::Stop(None)
             }
+            Moment::Fetch | Moment::Decoded(_) => Next::Go,
+            Moment::Stepped(insn, sp) => {
+                match insn.mnemonic() {
+                    Mnemonic::Call => {
+                        if calls.push(insn.next_ip(), sp).is_none() {
+                            return Next::Stop(None);
+                        }
+                    }
+                    Mnemonic::Ret if calls.unwind_to(cpu.rip, cpu.gpr[RSP]) => return Next::Go,
+                    _ => {}
+                }
 
-            let insn = self.fetch()?;
-            let sp = self.gpr[RSP];
-            self.step(&insn)?;
-
-            match insn.mnemonic() {
-                Mnemonic::Call => calls.push(insn.next_ip(), sp)?,
-                Mnemonic::Ret if calls.unwind_to(self.rip, self.gpr[RSP]) => continue,
-                _ => {}
-            } // a call used as a push never returns
-            let handed_over = insn.mnemonic() == Mnemonic::Ret
-                && self.gpr[RSP] == frame
-                && self.changed(&seeds).next().is_none()
-                && packer.contains(&self.rip);
-            if handed_over {
-                return Some(self.rip); // push ret
+                let handed_over = insn.mnemonic() == Mnemonic::Ret
+                    && cpu.gpr[RSP] == frame
+                    && cpu.changed(&seeds).next().is_none()
+                    && packer.contains(&cpu.rip);
+                match handed_over {
+                    true => Next::Stop(Some(cpu.rip)),
+                    false => Next::Go,
+                }
             }
-        }
-
-        None
+        })
+        .ok()
+        .flatten()
     }
 
     fn skip_api_call(&mut self, frame: u64) -> Option<()> {
@@ -511,13 +542,12 @@ impl Cpu<'_> {
             _ => &[RCX, RDX],
         };
         for reg in volatile {
-            self.gpr[*reg] = API_CLOBBER; // apis clobber them
+            self.gpr[*reg] = API_CLOBBER;
         }
         self.rip = back;
         Some(())
     }
 
-    // stdcall pops the same on every ret
     pub(super) fn stdcall_cleanup(&self, entry: u64) -> Option<u64> {
         let mut work = vec![entry];
         let mut seen = HashSet::new();
@@ -532,7 +562,7 @@ impl Cpu<'_> {
             }
 
             let Some(insn) = self.decode_at(at) else {
-                continue; // a page the capture lacks tells nothing about this path
+                continue;
             };
             match (insn.flow_control(), insn.mnemonic()) {
                 (FlowControl::Return, Mnemonic::Ret) => {
@@ -545,15 +575,15 @@ impl Cpu<'_> {
                     }
                 }
                 (FlowControl::UnconditionalBranch | FlowControl::IndirectBranch, Mnemonic::Jmp) => {
-                    work.extend(self.static_jump_target(&insn)); // iat thunks followed, a table jump ends this path
+                    work.extend(self.static_jump_target(&insn));
                 }
                 (FlowControl::ConditionalBranch, _) => {
                     work.extend([insn.next_ip(), insn.near_branch_target()]);
                 }
                 (FlowControl::Call | FlowControl::IndirectCall | FlowControl::Next, _) => {
-                    work.push(insn.next_ip()); // a callee returns past its call
+                    work.push(insn.next_ip());
                 }
-                _ => {} // a trap ends this path
+                _ => {}
             }
         }
 
@@ -565,7 +595,7 @@ impl Cpu<'_> {
             return Some(insn.near_branch_target());
         }
 
-        self.mem(fixed_address(insn)?, (self.bits / 8) as usize) // iat thunk
+        self.mem(fixed_address(insn)?, (self.bits / 8) as usize)
     }
 }
 
@@ -592,7 +622,6 @@ impl CallStack {
             .0
             .iter()
             .rposition(|call| call.returns_to == rip && sp >= call.sp)
-        // stdcall pops its arguments too
         else {
             return false;
         };

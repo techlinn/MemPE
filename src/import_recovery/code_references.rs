@@ -31,8 +31,8 @@ const CALLEE_SAVED: [Register; 8] = [
     Register::R15,
 ];
 const MAX_REFERENCED_SLOTS: usize = super::MAX_IMPORTS;
-const REX_RIP_LENGTH: usize = 7; // rex, opcode, modrm, disp32
-const MODRM_SIB: u8 = 0x04; // mod 00, rm 100, sib base 101: [index * scale + disp32]
+const REX_RIP_LENGTH: usize = 7;
+const MODRM_SIB: u8 = 0x04;
 const SIB_NO_BASE: u8 = 0x05;
 const SIB_BASE_MASK: u8 = 0x07;
 const MOV_IMMEDIATE_LENGTH: usize = 11;
@@ -77,6 +77,15 @@ pub(super) fn recover_referenced_imports(
         if recovered.contains(&slot) || plan.unbound_delay_slots.contains(&slot) {
             continue;
         }
+        if plan.not_an_import(slot) {
+            let export = read_pointer(memory, slot as usize, width)
+                .is_some_and(|value| exports.resolve(value).is_some());
+            plan.counts.non_import_slots = plan
+                .counts
+                .non_import_slots
+                .saturating_add(usize::from(export));
+            continue;
+        }
 
         entries.extend(referenced_candidate(
             image,
@@ -92,6 +101,7 @@ pub(super) fn recover_referenced_imports(
         recovered.contains(&slot)
             || plan.unbound_delay_slots.contains(&slot)
             || plan.stores_to(slot)
+            || plan.not_an_import(slot)
     };
     let fill = |slot: u32, module: &str| {
         let value = read_pointer(memory, slot as usize, width)?;
@@ -161,7 +171,6 @@ fn referenced_candidate(
         return None;
     }
 
-    // an indirect store cannot be seen
     let imported_variable = in_data && !plan.stores_unseen && exports.is_variable(value);
     let alone = reference == Reference::Loaded || !in_data;
     let module = &found.symbol.module;
@@ -243,7 +252,7 @@ fn guard_pointer_slots(image: &PeImage<'_>, observed_base: usize) -> BTreeSet<u3
     let kind = image.model().kind;
     let width = kind.pointer_width();
     let directory_rva = directory.rva().as_usize();
-    let declared = read_u32(memory, directory_rva).unwrap_or(0) as usize; // load config Size
+    let declared_size = read_u32(memory, directory_rva).unwrap_or(0) as usize;
 
     let check_pointer = match kind {
         PeKind::Pe32 => GUARD_CHECK_PE32,
@@ -253,7 +262,7 @@ fn guard_pointer_slots(image: &PeImage<'_>, observed_base: usize) -> BTreeSet<u3
     let dispatch_pointer = check_pointer.saturating_add(width);
     [check_pointer, dispatch_pointer]
         .into_iter()
-        .filter(|offset| offset.saturating_add(width) <= declared)
+        .filter(|offset| offset.saturating_add(width) <= declared_size)
         .filter_map(|offset| read_pointer(memory, directory_rva.checked_add(offset)?, width))
         .filter_map(|address| u32::try_from(address.checked_sub(observed_base)?).ok())
         .collect()
@@ -406,7 +415,7 @@ fn decode_x86_load(
     let code = memory.get(instruction..)?;
     let operand = match *code.first()? {
         MOV_EAX_MOFFS32 => code.get(1..5)?,
-        MOV_LOAD if is_disp32(*code.get(1)?) => code.get(2..6)?, // mov reg, [slot]; call reg
+        MOV_LOAD if is_disp32(*code.get(1)?) => code.get(2..6)?,
         _ => return None,
     };
 
@@ -521,7 +530,7 @@ fn indexed_stores(
     packer: &[Range<usize>],
 ) -> BTreeSet<u32> {
     let mut factory = InstructionInfoFactory::new();
-    let mut held: HashMap<Register, usize> = HashMap::new(); // full register -> rva it holds
+    let mut held: HashMap<Register, usize> = HashMap::new();
     let mut arrays = BTreeSet::new();
 
     for insn in instructions(memory, observed_base as u64, kind.bits(), &code) {
@@ -564,9 +573,9 @@ fn indexed_stores(
                     held.insert(insn.op0_register().full_register(), address);
                 }
             }
-            FlowControl::ConditionalBranch => {} // the fall through keeps every register
+            FlowControl::ConditionalBranch => {}
             FlowControl::Call | FlowControl::IndirectCall => {
-                held.retain(|register, _| CALLEE_SAVED.contains(register)); // windows calling conventions
+                held.retain(|register, _| CALLEE_SAVED.contains(register));
             }
             _ => held.clear(),
         }
@@ -608,6 +617,19 @@ fn decode_slot_store(
 
     holds_outside_pointer(memory, observed_base, slot, kind.pointer_width())
         .then(|| u32::try_from(slot).ok())?
+}
+
+pub(super) fn slots_used_in(
+    image: &PeImage<'_>,
+    observed_base: usize,
+    range: &Range<usize>,
+) -> BTreeSet<u32> {
+    let memory = image.bytes();
+    let kind = image.model().kind;
+    (range.start..range.end.min(memory.len()))
+        .filter_map(|at| decode_slot_reference(memory, observed_base, kind, at))
+        .map(|(slot, _)| slot)
+        .collect()
 }
 
 fn decode_slot_reference(

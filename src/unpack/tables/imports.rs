@@ -6,8 +6,8 @@ use crate::pe::{
 };
 use crate::unpack::{ImportedFunction, ModuleImports, PackerImports};
 
-pub(crate) const THUNK_SIZE: usize = 4; // PE32 packers only
-pub(crate) const ORDINAL_FLAG: u32 = 0x8000_0000;
+pub(crate) const THUNK_SIZE: usize = 4;
+const ORDINAL_FLAG: u32 = 0x8000_0000;
 
 pub(crate) trait OriginalBytes {
     fn original_u32(&mut self, rva: usize) -> Option<u32>;
@@ -63,7 +63,7 @@ pub(crate) fn listed_imports(
         });
     }
 
-    None // no end marker within the cap
+    None
 }
 
 fn listed_functions(
@@ -125,20 +125,19 @@ pub(crate) fn apply_listed_imports(
 }
 
 pub(crate) fn iat_span(
-    tables: impl IntoIterator<Item = (usize, usize)>, // first slot, slot count
+    tables: impl IntoIterator<Item = (usize, usize)>,
     width: usize,
 ) -> Option<(usize, usize)> {
     let mut first = usize::MAX;
     let mut end = 0;
     for (start, slots) in tables {
         first = first.min(start);
-        end = end.max(start.checked_add(slots.checked_add(1)?.checked_mul(width)?)?); // plus the terminator
+        end = end.max(start.checked_add(slots.checked_add(1)?.checked_mul(width)?)?);
     }
 
     (first < end).then(|| (first, end - first))
 }
 
-// msvc opens .rdata with the iat
 pub(crate) fn iat_start(image: &[u8], descriptors: usize) -> Option<usize> {
     (0..MAX_IMPORT_DESCRIPTORS)
         .map(|index| descriptors + index * IMPORT_DESCRIPTOR_SIZE)

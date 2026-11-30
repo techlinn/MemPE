@@ -12,7 +12,7 @@ const MAX_BLOCK_LEN: usize = 4_096;
 pub(super) enum End {
     Next(u64),
     Conditional(Instruction),
-    Exit(Instruction), // jmp out, ret or indirect jmp
+    Exit(Instruction),
 }
 
 pub(super) struct Block {
@@ -45,7 +45,7 @@ impl Body {
                 End::Conditional(branch) => Some(branch.next_ip()),
                 _ => None,
             })
-            .collect() // jcc then bare jmp
+            .collect()
     }
 
     fn reaches(&self, from: u64, to: u64) -> bool {

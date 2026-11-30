@@ -88,8 +88,7 @@ impl Snapshot {
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        let status = unsafe { PssFreeSnapshot(GetCurrentProcess(), self.handle) };
-        debug_assert_eq!(status, ERROR_SUCCESS.0);
+        let _ = unsafe { PssFreeSnapshot(GetCurrentProcess(), self.handle) };
     }
 }
 

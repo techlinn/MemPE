@@ -46,7 +46,7 @@ pub(crate) fn carve_embedded(memory: &[u8], source: CarveSource) -> CarveResult 
     let mut attempts = 0usize;
     let mut jumped = 0usize;
     let mut offset = match source {
-        CarveSource::Image => 1, // skip own header
+        CarveSource::Image => 1,
         CarveSource::Buffer => 0,
     };
 

@@ -83,7 +83,6 @@ fn measure_pages(process: HANDLE, base: usize, size: usize) -> PageCoverage {
         }
 
         for (slot, entry) in entries.iter().take(count).enumerate() {
-            // SAFETY: union integer view, any bits valid
             let flags = unsafe { entry.VirtualAttributes.Flags };
 
             if flags & WORKING_SET_VALID == 0 {
@@ -107,7 +106,7 @@ fn measure_pages(process: HANDLE, base: usize, size: usize) -> PageCoverage {
         first = first.saturating_add(count);
     }
 
-    coverage.flags.truncate(first); // a failed query is not a page that was never touched
+    coverage.flags.truncate(first);
 
     coverage
 }

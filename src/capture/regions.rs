@@ -19,10 +19,10 @@ pub(super) fn list_regions(handle: HANDLE) -> AppResult<Vec<MemoryRegion>> {
                 ));
             }
 
-            let error = unsafe { GetLastError() }; // query_region calls nothing after VirtualQueryEx
+            let error = unsafe { GetLastError() };
 
             if error != ERROR_INVALID_PARAMETER {
-                return Err(win32_status("VirtualQueryEx", error.0)); // only past the last user address is the end
+                return Err(win32_status("VirtualQueryEx", error.0));
             }
 
             return Ok(regions);
@@ -108,7 +108,7 @@ pub(super) fn is_readable(protect: u32) -> bool {
 
 pub(super) fn lasting_protection(protect: u32) -> Option<u32> {
     if protect & ACCESS_MASK == PAGE_NOACCESS.0 || protect & ACCESS_MASK == 0 {
-        return None; // no-access replaces the protection, a guard only masks it
+        return None;
     }
 
     Some(protect & !PAGE_GUARD.0)

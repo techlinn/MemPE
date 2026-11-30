@@ -50,9 +50,9 @@ use report::{
 
 #[repr(u8)]
 enum Exit {
-    Usage = 1,   // bad arguments, or the user said no
-    Failed = 2,  // no target, no capture or nothing written
-    Partial = 3, // written, but something is missing or unrestored
+    Usage = 1,
+    Failed = 2,
+    Partial = 3,
 }
 
 impl From<Exit> for ExitCode {

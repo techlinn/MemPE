@@ -27,7 +27,7 @@ pub(crate) struct OutputFolder {
 impl Drop for OutputFolder {
     fn drop(&mut self) {
         if self.created {
-            let _ignored = fs::remove_dir(&self.directory); // fails unless empty
+            let _ignored = fs::remove_dir(&self.directory);
         }
     }
 }
@@ -152,7 +152,7 @@ impl OutputFolder {
                 with_suffix(name, &format!("_{suffix}"))
             };
 
-            let key = candidate.to_lowercase(); // ntfs folds more than ascii
+            let key = candidate.to_lowercase();
             let path = self.directory.join(&candidate);
             let occupied_by_disk = self.policy == CollisionPolicy::Rename && path.exists();
 
@@ -277,7 +277,6 @@ fn shortened(name: &str) -> String {
 }
 
 fn is_reserved_windows_name(name: &str) -> bool {
-    // a device name ends at the first dot, whatever follows
     let stem = name
         .split('.')
         .next()

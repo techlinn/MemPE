@@ -8,7 +8,7 @@ use crate::dump::{self, DumpOutcome, DumpSummary};
 use crate::launch::{Method, Reached, Session};
 use crate::packers::LayoutBasis;
 use crate::process::TargetProcess;
-use crate::unpack::{PackerReport, State};
+use crate::unpack::{PackerId, PackerReport, State};
 
 fn kv(key: &str, value: impl Display) -> String {
     format!("{key}={value}")
@@ -52,8 +52,8 @@ pub(crate) fn render_launch(console: &Console, path: &Path, session: &Session) {
         kv("basis", basis),
         kv("method", method),
     ];
-    if session.splash_clicked {
-        fields.push(kv("splash", "clicked"));
+    if session.windows_answered > 0 {
+        fields.push(kv("windows_answered", session.windows_answered));
     }
     fields.push(kv("ms", elapsed));
     console.debug("launch", &fields);
@@ -204,7 +204,11 @@ fn render_image(console: &Console, image: &WrittenFile<dump::FileReport>) {
 
 fn render_packer(console: &Console, packer: &PackerReport, is_main: bool) {
     let restored = packer.listed(State::Restored);
-    if is_main {
+    let generic = packer.packer == PackerId::Unidentified;
+    if is_main && generic {
+        console.info(format_args!("no packer detected"));
+    }
+    if is_main && !generic {
         console.good(format_args!("detected {packer}"));
         let parts: Vec<String> = restored
             .iter()
@@ -228,7 +232,7 @@ fn render_packer(console: &Console, packer: &PackerReport, is_main: bool) {
     if !packer.evidence.is_empty() {
         fields.push(kv("evidence", packer.evidence.join("+")));
     }
-    fields.push(kv("path", "module"));
+    fields.push(kv("path", if generic { "generic" } else { "module" }));
     console.debug("packer", &fields);
 
     console.debug("restored", &restored);
@@ -290,8 +294,8 @@ pub(crate) fn render_analysis(console: &Console, outcome: &DumpOutcome) {
 
 #[derive(Clone, Copy)]
 enum Level {
-    Warn, // the dump may be wrong or incomplete
-    Note, // mempe repaired or noticed it, nothing to do
+    Warn,
+    Note,
 }
 
 #[derive(Default)]
@@ -452,9 +456,9 @@ fn capture_findings(findings: &mut Findings, capture: &dump::CaptureCounts) {
         );
     }
 
-    if !capture.headerless_live_code.is_empty() {
+    if !capture.headerless_live_code_bases.is_empty() {
         let bases = capture
-            .headerless_live_code
+            .headerless_live_code_bases
             .iter()
             .map(|base| format!("0x{base:X}"))
             .collect::<Vec<_>>()
@@ -551,6 +555,7 @@ fn image_findings(findings: &mut Findings, summary: &dump::DumpSummary) {
             Level::Note,
             "packer_slots_skipped",
         ),
+        (imports.non_import_slots, Level::Note, "non_import_slots"),
         (
             imports.skipped_delay_descriptors,
             Level::Note,

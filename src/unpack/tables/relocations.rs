@@ -18,7 +18,7 @@ const KNOWN_RELOCATION_KINDS: [u16; 5] = [
     RELOCATION_HIGHLOW,
     RELOCATION_DIR64,
 ];
-const USED_FIXUP_MAJORITY: usize = 3; // most fields still pointers
+const USED_FIXUP_MAJORITY: usize = 3;
 
 pub(crate) fn relocation_blocks(entries: &[(u32, u16)]) -> Option<Vec<u8>> {
     let mut sorted = entries.to_vec();
@@ -100,8 +100,8 @@ pub(crate) fn relocations_intact(bytes: &[u8], start: usize, size: usize) -> boo
 
 #[derive(Clone, Copy)]
 pub(crate) enum Fixups {
-    Pristine, // untouched since fixups
-    Used,     // program overwrote some fields
+    Pristine,
+    Used,
 }
 
 pub(crate) fn find_relocation_table(
@@ -114,7 +114,7 @@ pub(crate) fn find_relocation_table(
     let mut tables: Vec<Range<usize>> = Vec::new();
     for start in (image.start..image.end).step_by(page.max(1)) {
         if tables.last().is_some_and(|table| start < table.end) {
-            continue; // a later block of the table just found
+            continue;
         }
         if let Some(table) = relocation_table_at(original, start, image, base, fixups) {
             tables.push(table);
@@ -139,7 +139,7 @@ pub(crate) fn restore_relocation_directory(
 
     let image = first_section_rva(&model.sections)?..end;
     let page = model.section_alignment as usize;
-    let table = find_relocation_table(restored, &image, base, page, Fixups::Used)?; // packer's own fixup table
+    let table = find_relocation_table(restored, &image, base, page, Fixups::Used)?;
 
     model.set_directory(restored, BASERELOC_DIRECTORY, table.start, table.len())?;
     Some(table.start)
@@ -199,7 +199,7 @@ fn relocation_table_at(
 
         cursor = cursor.checked_add(size)?;
         if cursor >= image.end {
-            (cursor == image.end).then_some(())?; // fills its last page: no terminator
+            (cursor == image.end).then_some(())?;
             break;
         }
     }

@@ -23,7 +23,7 @@ const UNTRACKED_FLAGS: u32 = RflagsBits::DF | RflagsBits::IF;
 const MAX_INSNS: usize = 20_000;
 pub(super) const MAX_TARGETS: usize = 50_000;
 const ALL_BYTES: u8 = 0xFF;
-const SUB_OPCODES: Range<u8> = 0x28..0x2C; // xor's are 8 higher
+const SUB_OPCODES: Range<u8> = 0x28..0x2C;
 const TO_XOR: u8 = 8;
 const LEGACY_PREFIXES: [u8; 10] = [0x66, 0x67, 0xF2, 0xF3, 0x2E, 0x36, 0x3E, 0x26, 0x64, 0x65];
 const REX: Range<u8> = 0x40..0x50;
@@ -55,7 +55,7 @@ const NORETURN_APIS: [&str; 18] = [
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Live {
-    regs: [u8; GPR_COUNT], // a bit per live byte
+    regs: [u8; GPR_COUNT],
     flags: u32,
 }
 
@@ -66,8 +66,8 @@ const ALL_LIVE: Live = Live {
 
 struct Effect {
     reads: [u8; GPR_COUNT],
-    defs: [u8; GPR_COUNT],  // may write
-    kills: [u8; GPR_COUNT], // must write
+    defs: [u8; GPR_COUNT],
+    kills: [u8; GPR_COUNT],
     reads_flags: u32,
     writes_flags: u32,
     keep: bool,
@@ -117,7 +117,6 @@ impl<'a> Payload<'a> {
         (self.range.start - self.base()) as usize
     }
 
-    // past vmp's spare byte
     fn exit(&self, site: u64) -> StubExit {
         if let Some(known) = self.exits.borrow().get(&site) {
             return *known;
@@ -133,7 +132,6 @@ impl<'a> Payload<'a> {
         exit
     }
 
-    // mutation writes import calls as bare 5-byte calls
     fn is_import_stub(&self, site: usize, bare: bool) -> bool {
         if let Some(known) = self.stubs.borrow().get(&(site, bare)) {
             return *known;
@@ -171,7 +169,6 @@ impl<'a> Payload<'a> {
         self.entry_kind(target) == EntryKind::Code
     }
 
-    // mutation moves the code after an import call
     fn opens_with_proven_call(&self, target: u64) -> bool {
         let mut at = target;
         for _ in 0..PROLOGUE_INSNS {
@@ -183,7 +180,7 @@ impl<'a> Payload<'a> {
                 continue;
             }
             if insn.flow_control() == FlowControl::UnconditionalBranch && is_near_immediate(&insn) {
-                at = insn.near_branch_target(); // mutation splits blocks with jmps
+                at = insn.near_branch_target();
                 continue;
             }
             let call = insn.flow_control() == FlowControl::Call && is_near_immediate(&insn);
@@ -193,7 +190,6 @@ impl<'a> Payload<'a> {
         false
     }
 
-    // vmp leaves a dead jmp after a noreturn call
     fn calls_noreturn(
         &self,
         insn: &Instruction,
@@ -277,7 +273,7 @@ impl<'a> Payload<'a> {
                 insn.mnemonic(),
                 Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq
             ) {
-                return false; // vmp's own code
+                return false;
             }
 
             match insn.flow_control() {
@@ -298,7 +294,7 @@ impl<'a> Payload<'a> {
                         work.push(self.resume_after(&insn).unwrap_or(insn.next_ip()));
                     }
                 }
-                FlowControl::Interrupt | FlowControl::Exception => {} // int3, ud2, int 29h
+                FlowControl::Interrupt | FlowControl::Exception => {}
                 _ => return false,
             }
         }
@@ -346,7 +342,6 @@ impl<'a> Payload<'a> {
             && self.contains(insn.near_branch_target())
     }
 
-    // calls between protected functions go to the mutated copy
     fn continues(&self, insn: &Instruction, functions: &BTreeSet<u64>) -> Continues {
         let target = insn.near_branch_target();
         if !self.contains(target) || functions.contains(&target) || self.enters_machine(target) {
@@ -382,7 +377,6 @@ struct Function {
     capped: bool,
 }
 
-// vmp's tables point into the mutated layout
 pub(super) fn clean_in_place(
     restored: &mut [u8],
     code: &[Range<usize>],
@@ -481,7 +475,6 @@ pub(super) fn clean_in_place(
                     program_calls.extend(payload.contains(*site).then(|| (callee - base) as usize));
                     continue;
                 }
-                // vmp keeps a jmp at every protected entry
                 let mutated = !functions.contains(callee)
                     && entered.contains(callee)
                     && payload.compiled(*callee)
@@ -525,7 +518,7 @@ pub(super) fn clean_in_place(
     }
     for at in disputed(&decoded) {
         dead.insert(at, false);
-        decoded.remove(&at); // decoded two ways
+        decoded.remove(&at);
     }
 
     let returns: HashMap<u64, Instruction> = decoded
@@ -668,7 +661,6 @@ fn edges(
             vec![insn.next_ip(), insn.near_branch_target()]
         }
         FlowControl::UnconditionalBranch if is_near_immediate(insn) => {
-            // sdk regions start anywhere, at any stack depth
             let target = insn.near_branch_target();
             (payload.in_image(target) && payload.compiled(target))
                 .then_some(target)
@@ -701,7 +693,6 @@ fn edges(
     }
 }
 
-// vm handlers lift the stack above their entry at once
 fn keeps_its_stack(function: &Function, entry: u64, pushed: i64, bits: u32) -> bool {
     let mut depth: HashMap<u64, i64> = HashMap::new();
     let mut work = vec![(entry, 0i64)];
@@ -756,7 +747,7 @@ fn stack_moved(insn: &Instruction, bits: u32) -> Option<i64> {
 
     match insn.mnemonic() {
         Mnemonic::Ret => Some(0),
-        Mnemonic::Call => (bits == 64).then_some(0), // x86 callees may pop args
+        Mnemonic::Call => (bits == 64).then_some(0),
         Mnemonic::Enter | Mnemonic::Leave => None,
         Mnemonic::Pop if into_rsp => None,
         mnemonic
@@ -786,7 +777,6 @@ fn branch_landings(function: &Function) -> impl Iterator<Item = u64> + '_ {
     })
 }
 
-// x86 vmp places blocks first fit in freed .text
 fn in_holes(function: &Function, payload: &Payload<'_>) -> Vec<Range<usize>> {
     let base = payload.base();
     let mut runs: Vec<(Vec<&Instruction>, u64)> = Vec::new();
@@ -875,7 +865,6 @@ fn removable(function: &Function, payload: &Payload<'_>) -> Vec<(u64, bool)> {
         .collect()
 }
 
-// vmp writes xor r, r as sub r, r
 fn xor_back(restored: &mut [u8], range: Range<usize>, insn: &Instruction, bits: u32) -> bool {
     let same_register = insn.mnemonic() == Mnemonic::Sub
         && insn.op_count() == 2
@@ -901,7 +890,6 @@ fn xor_back(restored: &mut [u8], range: Range<usize>, insn: &Instruction, bits: 
     true
 }
 
-// vmp writes jmp X as push X; ret
 fn jump_back(
     restored: &mut [u8],
     payload: &Payload<'_>,
@@ -955,7 +943,6 @@ fn jump_back(
     Some(push.ip()..last.next_ip())
 }
 
-// vmp parks lone rets in import spare bytes
 fn returns_at(payload: &Payload<'_>, insn: &Instruction) -> Option<Instruction> {
     (insn.flow_control() == FlowControl::UnconditionalBranch && is_near_immediate(insn))
         .then_some(())?;
@@ -964,7 +951,6 @@ fn returns_at(payload: &Payload<'_>, insn: &Instruction) -> Option<Instruction> 
     (ret.mnemonic() == Mnemonic::Ret && ret.len() <= insn.len()).then_some(ret)
 }
 
-// random bytes after an entry jmp desync a linear decode
 fn jump_targets(image: &[u8], code: &[Range<usize>], payload: &Payload<'_>) -> Vec<(usize, usize)> {
     let base = payload.base();
     rel32_sites(image, code, &[JUMP_REL32])
@@ -972,13 +958,11 @@ fn jump_targets(image: &[u8], code: &[Range<usize>], payload: &Payload<'_>) -> V
         .collect()
 }
 
-// sdk regions start mid-function
 struct Reached {
-    jumps: HashMap<usize, Option<i64>>, // pushed before it
+    jumps: HashMap<usize, Option<i64>>,
     machines: BTreeSet<usize>,
 }
 
-// data pointers may point at data in code (vb6, delphi)
 fn reached_jumps(
     payload: &Payload<'_>,
     code: &[Range<usize>],
@@ -1110,7 +1094,6 @@ fn gate_behind(payload: &Payload<'_>, start: usize) -> Option<usize> {
     None
 }
 
-// entry jmps sit where the program refers to the function
 fn referenced(payload: &Payload<'_>, sites: &HashSet<usize>, named: &[usize]) -> HashSet<usize> {
     let program = &payload.image[..payload.start()];
     let base = payload.base();
@@ -1170,7 +1153,6 @@ fn pushes_or_pops(mnemonic: Mnemonic) -> bool {
     )
 }
 
-// vmp junk never writes memory
 fn effect(insn: &Instruction, factory: &mut InstructionInfoFactory) -> Effect {
     let info = factory.info(insn);
     let mut reads = [0u8; GPR_COUNT];
@@ -1184,7 +1166,7 @@ fn effect(insn: &Instruction, factory: &mut InstructionInfoFactory) -> Effect {
     for used in info.used_registers() {
         let register = used.register();
         let Some((index, bytes)) = gpr_bytes(register) else {
-            keep |= writes_access(used.access()); // xmm, segments
+            keep |= writes_access(used.access());
             continue;
         };
         if reads_access(used.access()) {
@@ -1197,7 +1179,7 @@ fn effect(insn: &Instruction, factory: &mut InstructionInfoFactory) -> Effect {
             }
             OpAccess::CondWrite | OpAccess::ReadCondWrite => {
                 defs[index] |= bytes;
-                reads[index] |= read_mask(register); // cmov, bsf keep the old value
+                reads[index] |= read_mask(register);
             }
             _ => {}
         }
@@ -1261,7 +1243,7 @@ fn side_effect(insn: &Instruction) -> bool {
                         | Mnemonic::Frstor
                 )
                 || insn.has_lock_prefix()
-                || insn.rflags_modified() & UNTRACKED_FLAGS != 0 // df and if outlive the function
+                || insn.rflags_modified() & UNTRACKED_FLAGS != 0
         }
         _ => true,
     }
@@ -1273,7 +1255,7 @@ fn gpr_bytes(register: Register) -> Option<(usize, u8)> {
     }
 
     let mask = match register.size() {
-        4 => ALL_BYTES, // 32-bit write zeroes the top
+        4 => ALL_BYTES,
         _ => read_mask(register),
     };
     Some((register.full_register().number(), mask))
@@ -1306,7 +1288,7 @@ fn exit_state(at: u64, succ: &BTreeMap<u64, Vec<u64>>, live_in: &BTreeMap<u64, L
 
     let mut state = Live::default();
     for target in targets {
-        let incoming = live_in.get(target).copied().unwrap_or(ALL_LIVE); // not decoded
+        let incoming = live_in.get(target).copied().unwrap_or(ALL_LIVE);
         for index in 0..GPR_COUNT {
             state.regs[index] |= incoming.regs[index];
         }

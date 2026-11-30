@@ -52,7 +52,7 @@ const PROCESS_POLL_DELAY: Duration = Duration::from_millis(100);
 const CAPTURE_DELAY_FILETIME: u64 = 10_000_000;
 pub(crate) const MAX_PATH_CHARS: usize = 32_768;
 pub(crate) const MAX_REGIONS: usize = 1 << 20;
-pub(crate) const ACCESS_MASK: u32 = 0xFF; // low byte is access, rest modifiers
+pub(crate) const ACCESS_MASK: u32 = 0xFF;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(crate) struct ProcessId(NonZeroU32);
@@ -149,8 +149,7 @@ impl OwnedHandle {
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
-        let result = unsafe { CloseHandle(self.0) };
-        debug_assert!(result.is_ok());
+        let _ = unsafe { CloseHandle(self.0) };
     }
 }
 
@@ -185,7 +184,7 @@ fn debug_privilege_granted() -> bool {
 
     let adjusted =
         unsafe { AdjustTokenPrivileges(token.raw(), false, Some(&privileges), 0, None, None) };
-    adjusted.is_ok() && unsafe { GetLastError() } != ERROR_NOT_ALL_ASSIGNED // succeeds without granting when not elevated
+    adjusted.is_ok() && unsafe { GetLastError() } != ERROR_NOT_ALL_ASSIGNED
 }
 
 struct ProcessEntry {
@@ -212,14 +211,14 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-const THREAD_START_ADDRESS: u32 = 9; // ThreadQuerySetWin32StartAddress
+const THREAD_QUERY_SET_WIN32_START_ADDRESS: u32 = 9;
 
-const BASIC_INFORMATION: u32 = 0; // peb address is the second field
-const WOW64_INFORMATION: u32 = 26; // 32-bit peb, zero when native
+const BASIC_INFORMATION: u32 = 0;
+const WOW64_INFORMATION: u32 = 26;
 const PEB_IMAGE_BASE_64: usize = 0x10;
 const PEB_IMAGE_BASE_32: usize = 0x08;
 const PEB_OS_VERSION_64: usize = 0x118;
-pub(crate) const OS_VERSION_SIZE: usize = 16; // major, minor, build, service pack, platform
+pub(crate) const OS_VERSION_SIZE: usize = 16;
 
 fn query_process_information(process: HANDLE, class: u32, answer: &mut [usize]) -> Option<()> {
     let length = u32::try_from(size_of_val(answer)).ok()?;
@@ -518,7 +517,7 @@ fn get_path(handle: &OwnedHandle) -> AppResult<PathBuf> {
         .get(..used)
         .ok_or_else(|| AppError::new("Windows returned an invalid process path length"))?;
 
-    Ok(PathBuf::from(OsString::from_wide(path))) // not every ntfs name is valid utf-16
+    Ok(PathBuf::from(OsString::from_wide(path)))
 }
 
 fn get_architecture(handle: &OwnedHandle) -> AppResult<TargetArchitecture> {
@@ -769,7 +768,7 @@ pub(crate) fn walk_regions(process: HANDLE, from: usize) -> impl Iterator<Item =
     .take(MAX_REGIONS)
 }
 
-pub(crate) struct DriveMap(Vec<(String, String)>); // device, then drive
+pub(crate) struct DriveMap(Vec<(String, String)>);
 
 impl DriveMap {
     pub(crate) fn read() -> Self {
@@ -843,7 +842,6 @@ pub(crate) fn threads(pid: u32) -> AppResult<Vec<u32>> {
     Ok(found)
 }
 
-// where each thread began, as windows recorded it at creation
 pub(crate) fn thread_starts(pid: u32) -> Vec<usize> {
     let Ok(ids) = threads(pid) else {
         return Vec::new();
@@ -858,7 +856,7 @@ pub(crate) fn thread_starts(pid: u32) -> Vec<usize> {
             let status = unsafe {
                 NtQueryInformationThread(
                     thread.raw(),
-                    THREAD_START_ADDRESS,
+                    THREAD_QUERY_SET_WIN32_START_ADDRESS,
                     (&raw mut start).cast(),
                     size_of::<usize>() as u32,
                     std::ptr::null_mut(),

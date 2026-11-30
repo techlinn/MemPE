@@ -21,8 +21,20 @@ struct Stripped {
 struct Hole {
     pages: Range<usize>,
     stub: Range<usize>,
-    protection: PAGE_PROTECTION_FLAGS,
+    protections: Vec<(usize, PAGE_PROTECTION_FLAGS)>,
     stepping: bool,
+}
+
+impl Hole {
+    fn set(
+        &self,
+        process: HANDLE,
+        change: impl Fn(PAGE_PROTECTION_FLAGS) -> PAGE_PROTECTION_FLAGS,
+    ) -> bool {
+        self.protections.iter().all(|(page, protection)| {
+            protect(process, *page, PAGE_SIZE, change(*protection)).is_some()
+        })
+    }
 }
 
 pub(super) enum HoleWrite {
@@ -32,10 +44,10 @@ pub(super) enum HoleWrite {
 
 pub(super) struct Trap {
     code: Vec<Range<usize>>,
-    stripped: BTreeMap<usize, Stripped>, // by page
+    stripped: BTreeMap<usize, Stripped>,
     hole: Option<Hole>,
     armed: bool,
-    executable_since: BTreeSet<usize>, // pages found executable again after the first arm
+    executable_since: BTreeSet<usize>,
 }
 
 impl Trap {
@@ -58,30 +70,36 @@ impl Trap {
 
     pub(super) fn open_hole(&mut self, process: HANDLE, stub: usize) -> bool {
         let pages = stub & !(PAGE_SIZE - 1)..(stub + MAX_STUB).next_multiple_of(PAGE_SIZE);
-        let Some(found) =
-            query_region(process, pages.start).filter(|found| found.state == MEM_COMMIT.0)
-        else {
+        let protections: Option<Vec<_>> = pages
+            .clone()
+            .step_by(PAGE_SIZE)
+            .map(|page| {
+                let found =
+                    query_region(process, page).filter(|found| found.state == MEM_COMMIT.0)?;
+                Some((page, PAGE_PROTECTION_FLAGS(found.protect)))
+            })
+            .collect();
+        let Some(protections) = protections else {
             return false;
         };
-        let protection = PAGE_PROTECTION_FLAGS(found.protect);
-        if protect(process, pages.start, pages.len(), read_execute(protection)).is_none() {
+
+        let hole = Hole {
+            pages: pages.clone(),
+            stub: stub..stub + MAX_STUB,
+            protections,
+            stepping: false,
+        };
+        if !hole.set(process, read_execute) {
             return false;
         }
-        self.executable_since
-            .extend(pages.clone().step_by(PAGE_SIZE));
-
-        self.hole = Some(Hole {
-            pages,
-            stub: stub..stub + MAX_STUB,
-            protection,
-            stepping: false,
-        });
+        self.executable_since.extend(pages.step_by(PAGE_SIZE));
+        self.hole = Some(hole);
         true
     }
 
     pub(super) fn hole_written(&mut self, process: HANDLE, at: usize) -> Option<HoleWrite> {
         let hole = self.hole.as_mut().filter(|hole| hole.pages.contains(&at))?;
-        let _ = protect(process, hole.pages.start, hole.pages.len(), hole.protection);
+        hole.set(process, |protection| protection);
 
         if hole.stub.contains(&at) {
             hole.stepping = true;
@@ -97,12 +115,7 @@ impl Trap {
         };
 
         hole.stepping = false;
-        let _ = protect(
-            process,
-            hole.pages.start,
-            hole.pages.len(),
-            read_execute(hole.protection),
-        );
+        hole.set(process, read_execute);
         true
     }
 
@@ -110,7 +123,6 @@ impl Trap {
         &self.code
     }
 
-    // where trapped code starts again past an address outside it
     pub(super) fn next_trapped(&self, address: usize) -> usize {
         self.code
             .iter()
@@ -157,7 +169,6 @@ impl Trap {
         self.armed = true;
     }
 
-    // one protection run, the hole's pages kept; returns where the next starts
     fn arm_run(&mut self, process: HANDLE, found: &MemoryRegion, run: Range<usize>) -> usize {
         let protection = PAGE_PROTECTION_FLAGS(found.protect);
         let hole = self.hole.as_ref().map(|hole| &hole.pages);
@@ -187,11 +198,10 @@ impl Trap {
             self.stripped.insert(page, stripped);
         }
         if self.armed {
-            self.executable_since.extend(pages.step_by(PAGE_SIZE)); // executable again after the first arm
+            self.executable_since.extend(pages.step_by(PAGE_SIZE));
         }
     }
 
-    // never executable since armed: nothing ran there natively
     pub(super) fn could_have_run(&self, address: usize) -> bool {
         self.executable_since
             .contains(&(address & !(PAGE_SIZE - 1)))
@@ -199,7 +209,7 @@ impl Trap {
 
     pub(super) fn release(&self, process: HANDLE) {
         if let Some(hole) = &self.hole {
-            let _ = protect(process, hole.pages.start, hole.pages.len(), hole.protection);
+            hole.set(process, |protection| protection);
         }
 
         let mut pages = self.stripped.iter().peekable();
@@ -216,7 +226,6 @@ impl Trap {
     }
 }
 
-// the start of a run, cut where it enters or leaves the hole
 fn piece(run: Range<usize>, hole: Option<&Range<usize>>) -> Range<usize> {
     let end = match hole {
         Some(hole) if hole.contains(&run.start) => hole.end,

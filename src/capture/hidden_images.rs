@@ -30,7 +30,6 @@ pub(super) fn readable_non_image_allocations(
         .filter(|(base, _)| !executable.contains(base))
         .collect::<BTreeMap<usize, u32>>();
 
-    // only a mapped view can be backed by a file
     let file_backed = |base: usize| mapped_file_name(space.handle(), base).is_some();
     candidates
         .into_iter()
@@ -315,7 +314,7 @@ fn allocation_extents(
     for region in regions {
         if !executable_allocations.contains(&region.allocation_base) || region.state != MEM_COMMIT.0
         {
-            continue; // reserved pages must not size an image
+            continue;
         }
 
         let end = region
@@ -419,7 +418,7 @@ fn raw_data_before_sections(
     })
 }
 
-pub(super) fn headerless_live_code(
+pub(super) fn headerless_live_code_bases(
     regions: &[MemoryRegion],
     allocations: &BTreeSet<usize>,
     hidden: &[(usize, usize)],

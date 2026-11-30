@@ -84,7 +84,7 @@ pub(crate) fn build<'a>(
 ) -> BuiltDump<'a> {
     let counts = CaptureCounts {
         executable_non_image_allocations: capture.executable_non_image_allocations,
-        headerless_live_code: capture.headerless_live_code,
+        headerless_live_code_bases: capture.headerless_live_code_bases,
         unscanned_bytes: capture.unscanned_non_image_bytes,
         locked_bytes: capture.locked_non_image_bytes,
         skipped: capture.skipped,
@@ -216,7 +216,6 @@ fn mark_resource_protection(images: &[CapturedImage], report: &mut BuiltDump<'_>
     }
 }
 
-// wow64 maps two
 fn resource_lookups_hooked(images: &[CapturedImage]) -> bool {
     images
         .iter()
@@ -229,7 +228,6 @@ fn resource_lookups_hooked(images: &[CapturedImage]) -> bool {
         .any(|ntdll| resource_apis_hooked(&ntdll.bytes))
 }
 
-// vmp resource protection hooks ntdll
 fn resource_apis_hooked(bytes: &[u8]) -> bool {
     const RESOURCE_APIS: [&str; 2] = ["LdrFindResource_U", "LdrAccessResource"];
 
@@ -237,7 +235,7 @@ fn resource_apis_hooked(bytes: &[u8]) -> bool {
         let jumps = bytes
             .get(function..function.saturating_add(REL32_LEN))
             .is_some_and(|code| code[0] == JUMP_REL32);
-        jumps && rel32_target(bytes, function).is_none_or(|target| target >= bytes.len()) // resource protection hooks ntdll
+        jumps && rel32_target(bytes, function).is_none_or(|target| target >= bytes.len())
     };
 
     RESOURCE_APIS
@@ -272,7 +270,7 @@ fn empty_report<'a>(
                 && !captured_bases.contains(&module.base)
         })
         .count();
-    let dll_failures = not_captured.saturating_sub(counts.skipped.total()); // skipped ones have their own count
+    let dll_failures = not_captured.saturating_sub(counts.skipped.total());
 
     BuiltDump {
         output,

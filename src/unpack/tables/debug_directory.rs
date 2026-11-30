@@ -11,8 +11,8 @@ use crate::pe::{
 const DEBUG_TIMESTAMP_OFFSET: usize = 4;
 pub(crate) const DEBUG_TYPE_CODEVIEW: u32 = 2;
 const MAX_DEBUG_TYPE: u32 = 20;
-const CODEVIEW_RSDS_HEADER: usize = 24; // signature, guid and age
-const CODEVIEW_NB10_HEADER: usize = 16; // signature, offset, timestamp and age
+const CODEVIEW_RSDS_HEADER: usize = 24;
+const CODEVIEW_NB10_HEADER: usize = 16;
 const PDB_EXTENSION: &[u8] = b".pdb";
 const MAX_PDB_PATH: usize = 1_024;
 const MAX_CODEVIEW_RECORDS: usize = 16;
@@ -76,14 +76,14 @@ pub(super) fn find_debug_directory(bytes: &[u8], image: &Range<usize>) -> Search
         let address = field(at, DEBUG_ADDRESS_OFFSET).map(|rva| rva as usize);
         let size = field(at, DEBUG_SIZE_OFFSET).map(|size| size as usize);
         address.zip(size).is_some_and(|(address, size)| {
-            address == 0 // not mapped
+            address == 0
                 || image.contains(&address)
                     && address.checked_add(size).is_some_and(|stop| stop <= end)
         })
     };
     let belongs = |at: usize| {
         anchors.contains(&at)
-            || timestamp != 0 // zero is no link between neighbours
+            || timestamp != 0
                 && field(at, 0) == Some(0)
                 && field(at, DEBUG_TIMESTAMP_OFFSET) == Some(timestamp)
                 && field(at, DEBUG_TYPE_OFFSET)

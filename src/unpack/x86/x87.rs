@@ -9,25 +9,25 @@ const EXPONENT: u16 = 0x7FFF;
 const BIAS: i32 = 16383;
 const INTEGER_BIT: u64 = 1 << 63;
 const POWER_ON_CONTROL_WORD: u16 = 0x037F; // exceptions masked, nearest, 64-bit precision
-const ROUNDING_SHIFT: u16 = 10; // control word bits 10 and 11
+const ROUNDING_SHIFT: u16 = 10;
 const PRECISION_MASKED: u16 = 1 << 5;
 const REGISTERS: usize = 8;
 
 const DOUBLE_BIAS: i32 = 1023;
-const DOUBLE_EXPONENTS: std::ops::RangeInclusive<i32> = -1022..=1023; // normal doubles
+const DOUBLE_EXPONENTS: std::ops::RangeInclusive<i32> = -1022..=1023;
 const DOUBLE_EXPONENT_FIELD: u64 = 0x7FF;
 const DOUBLE_FRACTION_BITS: u32 = 52;
 const BITS_A_DOUBLE_DROPS: u64 = (1 << 11) - 1;
-const CHECKED_EXPONENT: i32 = 400; // the fma residue cannot underflow inside it
+const CHECKED_EXPONENT: i32 = 400;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct X87 {
     st: [Ext80; REGISTERS],
     used: [bool; REGISTERS],
     top: usize,
-    c: [bool; 4], // c0..c3
+    c: [bool; 4],
     cw: u16,
-    status_known: bool, // an inexact store sets bits this does not model
+    status_known: bool,
 }
 
 impl Default for X87 {
@@ -76,7 +76,7 @@ impl X87 {
     fn push(&mut self, value: Ext80) -> Option<()> {
         let slot = self.physical(REGISTERS - 1);
         if self.used[slot] {
-            return None; // stack fault
+            return None;
         }
 
         self.top = slot;
@@ -155,7 +155,7 @@ impl Ext80 {
             mantissa,
             sign_exponent,
         };
-        (value.is_zero() || value.is_normal() || value.is_infinite()).then_some(value) // nans and denormals raise flags
+        (value.is_zero() || value.is_normal() || value.is_infinite()).then_some(value)
     }
 
     fn from_integer(value: i64) -> Self {
@@ -177,7 +177,7 @@ impl Ext80 {
             return None;
         }
 
-        let shift = BIAS + 63 - self.exponent(); // value is mantissa / 2^shift
+        let shift = BIAS + 63 - self.exponent();
         let mantissa = u128::from(self.mantissa);
         let magnitude = match shift {
             ..=0 if -shift >= 64 => return None,
@@ -229,7 +229,7 @@ impl Ext80 {
                 mantissa: 0,
                 sign_exponent: sign,
             }),
-            (0, _) => None, // denormal operand flag
+            (0, _) => None,
             (field, 0) if field == all_ones => Some(Self {
                 mantissa: INTEGER_BIT,
                 sign_exponent: sign | EXPONENT,
@@ -253,13 +253,13 @@ impl Ext80 {
             && self.mantissa & BITS_A_DOUBLE_DROPS == 0
             && DOUBLE_EXPONENTS.contains(&exponent);
         let field = ((exponent + DOUBLE_BIAS) as u64) << DOUBLE_FRACTION_BITS;
-        let fraction = (self.mantissa << 1) >> 12; // without the integer bit
+        let fraction = (self.mantissa << 1) >> 12;
         fits.then(|| f64::from_bits(sign | field | fraction))
     }
 
     fn compare(self, other: Self) -> Ordering {
         if self.is_zero() && other.is_zero() {
-            return Ordering::Equal; // +0 and -0
+            return Ordering::Equal;
         }
 
         let magnitude = |value: Self| (value.exponent(), value.mantissa);
@@ -281,9 +281,9 @@ fn checked(value: f64) -> bool {
 fn exact_sum(a: f64, b: f64, rounding: Rounding) -> Option<f64> {
     let sum = a + b;
     let b_part = sum - a;
-    let error = (a - (sum - b_part)) + (b - b_part); // two-sum
+    let error = (a - (sum - b_part)) + (b - b_part);
 
-    let signed_zero = sum == 0.0 && rounding != Rounding::Nearest; // rounding picks its sign
+    let signed_zero = sum == 0.0 && rounding != Rounding::Nearest;
     (sum.is_finite() && error == 0.0 && !signed_zero).then_some(sum)
 }
 
@@ -320,7 +320,7 @@ fn exact_root(a: f64) -> Option<f64> {
 }
 
 enum X87Operand {
-    Mem(Ext80), // against st0
+    Mem(Ext80),
     St(usize),
 }
 
@@ -365,10 +365,10 @@ impl Cpu<'_> {
         let limit = 1i128 << (size * 8 - 1);
         let value = v
             .to_integer(rounding)
-            .filter(|value| (-limit..limit).contains(value))?; // else the invalid flag
+            .filter(|value| (-limit..limit).contains(value))?;
         if !v.is_whole() {
             if self.x87.cw & PRECISION_MASKED == 0 {
-                return None; // traps
+                return None;
             }
             self.x87.status_known = false;
         }

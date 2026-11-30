@@ -18,7 +18,6 @@ use crate::{AppError, AppResult};
 const MEMPE_IMPORT_CHARACTERISTICS: u32 =
     IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA;
 
-// None: no header room
 pub(super) fn append_import_section(
     output: &mut Vec<u8>,
     model: &PeModel,
@@ -60,7 +59,7 @@ pub(super) fn append_import_section(
     let payload = build_import_payload(plan, model.kind, virtual_address)?;
 
     let raw_offset = match model.is_low_alignment() {
-        true => virtual_address as usize, // low alignment: offset == rva
+        true => virtual_address as usize,
         false => align_up(output.len(), model.file_alignment as usize)?,
     };
 
@@ -193,7 +192,7 @@ fn clear_bound_imports(
         table.fill(0);
     }
 
-    Ok(model.clear_directory(output, BOUND_IMPORT_DIRECTORY)) // stale once descriptors move
+    Ok(model.clear_directory(output, BOUND_IMPORT_DIRECTORY))
 }
 
 fn write_mempe_section_header(
@@ -372,7 +371,6 @@ fn write_import_descriptor(
     )
 }
 
-// the descriptors the plan keeps come first
 fn descriptor_offset(plan: &ImportPlan, index: usize) -> AppResult<usize> {
     index
         .checked_mul(IMPORT_DESCRIPTOR_SIZE)

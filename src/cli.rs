@@ -6,8 +6,8 @@ use std::time::Duration;
 use crate::rebuild::EntryPointRva;
 use crate::{AppError, AppResult};
 
-const IMAGE_ALIGNMENT: usize = 0x10000; // windows maps images on allocation granularity
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60); // vmp's virtual machine can take half a minute to start
+const IMAGE_ALIGNMENT: usize = 0x10000;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub const HELP: &str = r"mempe - Windows PE memory dumper and unpacker
 
@@ -193,7 +193,7 @@ fn parse_watch_name(value: OsString) -> AppResult<String> {
         return Err(AppError::new("-w takes a file name, not a path"));
     }
     if Path::new(&name).extension().is_none() {
-        name.push_str(".exe"); // a bare name never matches
+        name.push_str(".exe");
     }
 
     Ok(name)
@@ -283,7 +283,7 @@ fn parse_entry_point(value: OsString) -> AppResult<EntryPointRva> {
     let text = value
         .into_string()
         .map_err(|_| AppError::new("entry-point RVA must use valid text"))?;
-    let hex = strip_hex(&text).unwrap_or(&text); // rvas are read and written in hex everywhere
+    let hex = strip_hex(&text).unwrap_or(&text);
     let parsed = u32::from_str_radix(hex, 16)
         .map_err(|_| AppError::new(format!("invalid entry-point RVA: {text:?}")))?;
     EntryPointRva::new(parsed)

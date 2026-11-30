@@ -28,7 +28,7 @@ pub(crate) fn relocation_block(bytes: &[u8], at: usize) -> Option<(usize, usize)
     let page = read_u32(bytes, at).ok()?;
     let size = read_u32(bytes, at.checked_add(4)?).ok()?;
 
-    Some((page as usize, size as usize)) // page rva, block size with header
+    Some((page as usize, size as usize))
 }
 
 pub(crate) fn relocation_words(body: &[u8]) -> impl Iterator<Item = u16> + '_ {
@@ -87,7 +87,6 @@ pub(crate) fn checked_add(left: usize, right: usize, field: &str) -> AppResult<u
         .ok_or_else(|| AppError::new(format!("{field} overflowed")))
 }
 
-// shannon entropy in bits per byte
 pub(crate) fn entropy<'a>(bytes: impl IntoIterator<Item = &'a u8>) -> f64 {
     let mut counts = [0u64; 256];
     for byte in bytes {

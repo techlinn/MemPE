@@ -1,22 +1,22 @@
 use std::ops::Range;
 
-use super::{NAMED_BY_CONTENTS, Packer, SPLIT_BY_HEADER, UNPROVEN_FLAGS, resolved_import};
-use crate::pe::UNWIND_INFO_OFFSET;
+use super::{NAMED_BY_CONTENTS, Packer, SPLIT_BY_HEADER, UNPROVEN_FLAGS};
 use crate::pe::bytes::{read_pointer, read_u16, read_u32, write_u16, write_u32};
 use crate::pe::parse::{parse_disk_image, parse_memory_image};
 use crate::pe::{
-    BASERELOC_DIRECTORY, BOUND_IMPORT_DIRECTORY, DYNAMIC_BASE, EXCEPTION_DIRECTORY,
-    EXPORT_DIRECTORY, IAT_DIRECTORY, IMPORT_DIRECTORY, MAX_IMPORT_DESCRIPTORS, MAX_IMPORTS,
-    MAX_RELOCATIONS, PAGE_SHIFT, PAGE_SIZE, PeImage, PeKind, PeModel, RESOURCE_DIRECTORY,
-    RUNTIME_FUNCTION_SIZE, SectionModel, UNWIND_CHAINED, UNWIND_VERSION_MASK,
+    BASERELOC_DIRECTORY, BOUND_IMPORT_DIRECTORY, DYNAMIC_BASE, EXPORT_DIRECTORY, IAT_DIRECTORY,
+    IMPORT_DIRECTORY, MAX_IMPORT_DESCRIPTORS, MAX_IMPORTS, MAX_RELOCATIONS, PAGE_SHIFT, PAGE_SIZE,
+    PeImage, PeKind, PeModel, RESOURCE_DIRECTORY, RUNTIME_FUNCTION_INDIRECT, SectionModel,
+    UNWIND_VERSION_MASK,
 };
 use crate::unpack::codecs::{DecodeError, Decoded, lzma, lzmat};
 use crate::unpack::tables::{
     LinkerTree, PlannedSection, RESOURCE_SIZE_ALIGNMENT, Restoration, SectionHints, SectionKind,
     clear_header_slack, export_forwarders, iat_span, linker_export_layout, linker_resource_layout,
-    place, pogo_parts, pogo_sections, pogo_tls_directory, read_c_string, recover_directories,
-    relocation_blocks, relocations_intact, replace_first_section, resource_leaf, restore_tls,
-    restored_or_cleared, return_moved_leaves, split_merged_section, walk_resources,
+    place, pogo_parts, pogo_sections, pogo_tls_directory, read_c_string, relocation_blocks,
+    relocations_intact, replace_first_section, resource_leaf, restore_program_tables,
+    restored_or_cleared, return_moved_leaves, runtime_functions, split_merged_section,
+    walk_resources,
 };
 use crate::unpack::x86::branches::{REL32_LEN, relative};
 use crate::unpack::x86::opcodes::{CALL_MODRM, CALL_REL32, GROUP_FF, JUMP_REL32, LEA};
@@ -36,19 +36,20 @@ const X64_DATA_OFFSET: usize = 3;
 const X64_LEA_END: usize = 7;
 const DATA_RELOCATION_SIZE: usize = 4;
 const DATA_RELOCATION_RVA: usize = 12;
-const MAX_EPILOGUE: usize = 32; // pops before jmp
+const MAX_EPILOGUE: usize = 32;
 const RETURN_TRUE: [u8; 3] = [0xB0, 0x01, 0xC3]; // mov al,1 / ret
-const HINTS_END: u32 = u32::MAX; // ends delta list
-const MAX_HINT_ENTRY: usize = 512; // longest zeroed name
+const HINTS_END: u32 = u32::MAX;
+const MAX_HINT_ENTRY: usize = 512;
 const MIN_HINT_ENTRY: usize = 2;
 const ORDINAL_MARKER: u8 = 0x20; // <= 0x20: ordinal record
 const RELOCATION_MORE: u8 = 1; // 7 bit be varint, low bit continues
-const EXPORT_ALIGNMENT: usize = 2; // msvc pads exports to even
+const EXPORT_ALIGNMENT: usize = 2;
 const PAYLOAD_HEADER: usize = 6; // size in pages, then the packed size
 const LITERAL_POSITION_MASK: u8 = 0x0F;
 const POSITION_SHIFT: u8 = 4;
-const FILTER_TAIL: usize = 0x1000; // last page stays unfiltered
+const FILTER_TAIL: usize = 0x1000;
 const RIP_INDIRECT_MASK: u8 = 0xFD; // modrm 15 or 17 only, FF 25 is left alone
+const LOWEST_MODULE: usize = 0x10000;
 
 struct Stub {
     first_section: usize,
@@ -164,7 +165,7 @@ fn data_block(
     (*bytes.get(jump)? == JUMP_REL32).then_some(())?;
 
     let field = |offset: usize| -> Option<usize> {
-        let offset = offset.checked_add(kind.pointer_width() - 4)?; // after qword on x64
+        let offset = offset.checked_add(kind.pointer_width() - 4)?;
         Some(read_u32(bytes, data.checked_add(offset)?).ok()? as usize)
     };
 
@@ -175,7 +176,7 @@ fn data_block(
 
     let relocation_size = field(DATA_RELOCATION_SIZE)?;
     let relocation_rva = match relocation_size {
-        0 => 0, // exes end the block here
+        0 => 0,
         _ => field(DATA_RELOCATION_RVA)?,
     };
 
@@ -276,23 +277,15 @@ fn restore(
     );
 
     let pogo = pogo_parts(&restored, model, stub.stub_start);
-    let tls = restore_tls(
+    restore_program_tables(
         &mut restored,
         model,
         base,
         stub.stub_start,
-        pogo.as_deref().and_then(pogo_tls_directory),
-    );
-    report.record(Part::Tls, tls);
-
-    recover_directories(
-        &mut restored,
-        model,
-        origin.base,
-        stub.stub_start,
         &origin.writable_sections(model),
+        pogo.as_deref().and_then(pogo_tls_directory),
         &mut report,
-    ); // load config and the rest the stub's header no longer names
+    );
 
     if unwind_info_erased(&restored, model) {
         report.lost(Part::Unwind);
@@ -463,7 +456,7 @@ fn original_images(
 
     let size = usize::from(read_u16(payload, 0).ok()?) << PAGE_SHIFT;
     let packed_size = read_u32(payload, 2).ok()? as usize;
-    let stream_end = PAYLOAD_HEADER.checked_add(packed_size)?.min(payload.len()); // lzmat over-count
+    let stream_end = PAYLOAD_HEADER.checked_add(packed_size)?.min(payload.len());
     let stream = payload.get(PAYLOAD_HEADER..stream_end)?;
     (first.checked_add(size)? <= image_size).then_some(())?;
 
@@ -535,7 +528,7 @@ struct HintListing<'a> {
     memory: &'a [u8],
     listing: &'a [u8],
     kind: PeKind,
-    image: Range<usize>, // as addresses
+    image: Range<usize>,
     program: Range<usize>,
     kept_names: bool,
 }
@@ -543,7 +536,7 @@ struct HintListing<'a> {
 impl HintListing<'_> {
     fn filled(&self, at: usize) -> bool {
         read_pointer(self.memory, at, self.kind)
-            .is_ok_and(|value| resolved_import(value, &self.image))
+            .is_ok_and(|value| value >= LOWEST_MODULE && !self.image.contains(&value))
     }
 
     fn block_at(&self, cursor: usize, delta_at: usize, blocks: &[IatBlock]) -> Option<IatBlock> {
@@ -603,8 +596,8 @@ impl HintListing<'_> {
             };
 
             match next {
-                Some((_, start)) if start != block.start => return None, // two records name different tables
-                Some(_) => {} // later records repeat the delta when tables touch
+                Some((_, start)) if start != block.start => return None,
+                Some(_) => {}
                 None => next = Some((at, block.start)),
             }
         }
@@ -736,7 +729,7 @@ fn original_tree_start(restored: &[u8], tree: &LinkerTree, end: usize) -> Option
         .filter_map(|entry| read_u32(&tree.bytes, *entry).ok())
         .map(|rva| rva as usize)
         .filter(|rva| *rva < end)
-        .min()?; // msvc: tree first, before the leaves
+        .min()?;
 
     let mut start = lowest - lowest % PAGE_SIZE;
     loop {
@@ -778,14 +771,14 @@ fn restore_relocations(restored: &mut [u8], model: &PeModel, stub: &Stub) -> Res
         return if model.is_dll {
             Restoration::Absent
         } else {
-            Restoration::Lost // mpress strips them from exes
+            Restoration::Lost
         };
     }
 
     let kind = model.kind.relocation_type();
 
     let in_place =
-        start.saturating_add(size) <= stub.stub_start && relocations_intact(restored, start, size); // <= 2.05 keeps the original blocks
+        start.saturating_add(size) <= stub.stub_start && relocations_intact(restored, start, size);
     let table = if in_place {
         restored
             .get(start..start.saturating_add(size))
@@ -861,26 +854,11 @@ fn decode_relocations(bytes: &[u8], start: usize, size: usize, end: usize) -> Op
 }
 
 fn unwind_info_erased(bytes: &[u8], model: &PeModel) -> bool {
-    if model.kind != PeKind::Pe32Plus {
-        return false;
-    }
-
-    let Some(table) = model.directory(bytes, EXCEPTION_DIRECTORY) else {
-        return false;
-    };
-
-    let start = table.rva().as_usize();
-    let held = bytes.len().saturating_sub(start) / RUNTIME_FUNCTION_SIZE;
-    let count = (table.size() as usize / RUNTIME_FUNCTION_SIZE).min(held); // the size field is the packer's
-
-    (0..count).any(|index| {
-        let entry = start + index * RUNTIME_FUNCTION_SIZE + UNWIND_INFO_OFFSET;
-        read_u32(bytes, entry).is_ok_and(|unwind| {
-            unwind & UNWIND_CHAINED == 0
-                && bytes
-                    .get(unwind as usize)
-                    .is_some_and(|header| header & UNWIND_VERSION_MASK == 0)
-        })
+    runtime_functions(bytes, model).iter().any(|function| {
+        function.unwind_info as u32 & RUNTIME_FUNCTION_INDIRECT == 0
+            && bytes
+                .get(function.unwind_info)
+                .is_some_and(|header| header & UNWIND_VERSION_MASK == 0)
     })
 }
 

@@ -1,6 +1,7 @@
 use iced_x86::{Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
 use super::emulator::{Cpu, RSP, gpr_count};
+use super::run_loop::{Halt, Moment, Next};
 use crate::pe::process_memory::ProcessMemory;
 
 const SAVE_STEPS: usize = 4096;
@@ -51,7 +52,7 @@ struct EarlyCall {
 pub(crate) enum EntryKind {
     Machine,
     Code,
-    Api, // an import's thunk or stub
+    Api,
     Unknown,
 }
 
@@ -59,7 +60,6 @@ pub(crate) fn saves_context(image: &[u8], base: u64, bits: u32, start: u64) -> b
     entry_kind(image, base, bits, start, None) == EntryKind::Machine
 }
 
-// vm entries save flags and registers first
 pub(crate) fn entry_kind<'a>(
     image: &'a [u8],
     base: u64,
@@ -79,17 +79,22 @@ pub(crate) fn entry_kind<'a>(
     let mut flags_saved = false;
     let mut saved: Vec<Register> = Vec::new();
     let mut changed: Vec<Register> = vec![Register::RSP];
+    let mut written: Vec<Register> = Vec::new();
     let width = (bits / 8) as usize;
     let mut early: Option<EarlyCall> = None;
 
-    for _ in 0..SAVE_STEPS {
-        let came_back = early.as_ref().is_some_and(|call| {
-            cpu.rip == call.back && cpu.gpr[RSP] == call.slot.wrapping_add(width as u64)
-        });
-        if came_back {
-            return EntryKind::Code;
-        }
-        if !cpu.in_image(cpu.rip) {
+    let run = cpu.drive(SAVE_STEPS, |cpu, moment| match moment {
+        Moment::Fetch => {
+            let came_back = early.as_ref().is_some_and(|call| {
+                cpu.rip == call.back && cpu.gpr[RSP] == call.slot.wrapping_add(width as u64)
+            });
+            if came_back {
+                return Next::Stop(EntryKind::Code);
+            }
+            if cpu.in_image(cpu.rip) {
+                return Next::Go;
+            }
+
             let back = cpu
                 .mem(cpu.gpr[RSP], width)
                 .filter(|back| cpu.in_image(*back));
@@ -97,75 +102,88 @@ pub(crate) fn entry_kind<'a>(
                 let through_program = (0..gpr_count(bits))
                     .filter(|index| *index != RSP)
                     .any(|index| program[index] == cpu.rip && !changed.contains(&BY_NUMBER[index]));
-                return match through_program {
+                return Next::Stop(match through_program {
                     true => EntryKind::Code,
                     false => EntryKind::Api,
-                };
+                });
             };
-            let Some(cleanup) = api_cleanup(&cpu, bits) else {
-                return EntryKind::Unknown;
+            let Some(cleanup) = api_cleanup(cpu, bits) else {
+                return Next::Stop(EntryKind::Unknown);
             };
             cpu.gpr[RSP] = cpu.gpr[RSP].wrapping_add(width as u64 + cleanup);
             cpu.rip = back;
             changed.push(Register::RAX);
-            continue;
+            Next::Again
         }
-        let Some(insn) = cpu.fetch() else {
-            return EntryKind::Unknown;
-        };
-        if !flags_saved && early.is_none() && insn.mnemonic() == Mnemonic::Call {
-            early = Some(EarlyCall {
-                slot: cpu.gpr[RSP].wrapping_sub(width as u64),
-                back: insn.next_ip(),
-            });
-        }
-        match insn.mnemonic() {
-            Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq => flags_saved = true,
-            Mnemonic::Pushad => saved.extend_from_slice(general),
-            _ if !flags_saved && insn.rflags_modified() != 0 => return EntryKind::Code,
-            _ if !flags_saved && insn.rflags_read() != 0 => return EntryKind::Code,
-            _ => {}
-        }
-        saved.extend(stored_register(&insn, bits));
+        Moment::Decoded(insn) => {
+            if !flags_saved && early.is_none() && insn.mnemonic() == Mnemonic::Call {
+                early = Some(EarlyCall {
+                    slot: cpu.gpr[RSP].wrapping_sub(width as u64),
+                    back: insn.next_ip(),
+                });
+            }
+            match insn.mnemonic() {
+                Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq => flags_saved = true,
+                Mnemonic::Pushad => saved.extend_from_slice(general),
+                _ if !flags_saved && insn.rflags_modified() != 0 => {
+                    return Next::Stop(EntryKind::Code);
+                }
+                _ if !flags_saved && insn.rflags_read() != 0 => return Next::Stop(EntryKind::Code),
+                _ => {}
+            }
+            saved.extend(stored_register(insn, bits));
 
-        let written: Vec<Register> = factory
-            .info(&insn)
-            .used_registers()
-            .iter()
-            .filter(|used| writes(used.access()))
-            .map(|used| used.register().full_register())
-            .collect();
-        let lost = written.iter().any(|register| {
-            let other = !register.is_gpr() && !matches!(register, Register::RIP | Register::EIP);
-            other || (general.contains(register) && !saved.contains(register))
-        });
-        if lost {
-            return EntryKind::Code;
+            written = factory
+                .info(insn)
+                .used_registers()
+                .iter()
+                .filter(|used| writes(used.access()))
+                .map(|used| used.register().full_register())
+                .collect();
+            let lost = written.iter().any(|register| {
+                let other =
+                    !register.is_gpr() && !matches!(register, Register::RIP | Register::EIP);
+                other || (general.contains(register) && !saved.contains(register))
+            });
+            match lost {
+                true => Next::Stop(EntryKind::Code),
+                false => Next::Go,
+            }
         }
-        if cpu.step(&insn).is_none() {
+        Moment::Stepped(..) => {
+            changed.append(&mut written);
+
+            if flags_saved && general.iter().all(|register| saved.contains(register)) {
+                return Next::Stop(
+                    match early
+                        .as_ref()
+                        .is_some_and(|call| comes_back(cpu, call, width))
+                    {
+                        true => EntryKind::Code,
+                        false => EntryKind::Machine,
+                    },
+                );
+            }
+            Next::Go
+        }
+    });
+
+    match run {
+        Ok(kind) => kind,
+        Err(Halt::Faulted(insn)) => {
             let through_program = [insn.memory_base(), insn.memory_index()]
                 .into_iter()
                 .filter(|register| register.is_gpr())
                 .any(|register| !changed.contains(&register.full_register()));
-            return match through_program {
+            match through_program {
                 true => EntryKind::Code,
                 false => EntryKind::Unknown,
-            };
+            }
         }
-        changed.extend(written);
-
-        if flags_saved && general.iter().all(|register| saved.contains(register)) {
-            return match early.is_some_and(|call| comes_back(&mut cpu, &call, width)) {
-                true => EntryKind::Code,
-                false => EntryKind::Machine,
-            };
-        }
+        Err(_) => EntryKind::Unknown,
     }
-
-    EntryKind::Unknown
 }
 
-// packers enter machines with a call used as a push
 pub(crate) fn call_returns<'a>(
     image: &'a [u8],
     base: u64,
@@ -192,35 +210,30 @@ pub(crate) fn call_returns<'a>(
 }
 
 fn comes_back(cpu: &mut Cpu<'_>, call: &EarlyCall, width: usize) -> bool {
-    for _ in 0..RETURN_STEPS {
+    cpu.drive(RETURN_STEPS, |cpu, moment| {
+        if !matches!(moment, Moment::Fetch) {
+            return Next::Go;
+        }
         if cpu.rip == call.back {
-            return cpu.gpr[RSP] == call.slot.wrapping_add(width as u64);
+            return Next::Stop(cpu.gpr[RSP] == call.slot.wrapping_add(width as u64));
         }
-        if !cpu.in_image(cpu.rip) {
-            let Some(back) = cpu
-                .mem(cpu.gpr[RSP], width)
-                .filter(|back| cpu.in_image(*back))
-            else {
-                return false;
-            };
-            let Some(cleanup) = api_cleanup(cpu, cpu.bits) else {
-                return false;
-            };
-            cpu.gpr[RSP] = cpu.gpr[RSP].wrapping_add(width as u64 + cleanup);
-            cpu.rip = back;
-            continue;
+        if cpu.in_image(cpu.rip) {
+            return Next::Go;
         }
-        let Some(insn) = cpu.fetch() else {
-            return false;
+
+        let back = cpu
+            .mem(cpu.gpr[RSP], width)
+            .filter(|back| cpu.in_image(*back));
+        let (Some(back), Some(cleanup)) = (back, api_cleanup(cpu, cpu.bits)) else {
+            return Next::Stop(false);
         };
-        if cpu.step(&insn).is_none() {
-            return false;
-        }
-    }
-    false
+        cpu.gpr[RSP] = cpu.gpr[RSP].wrapping_add(width as u64 + cleanup);
+        cpu.rip = back;
+        Next::Again
+    })
+    .unwrap_or(false)
 }
 
-// stdcall apis pop their args; unknown fails closed
 fn api_cleanup(cpu: &Cpu<'_>, bits: u32) -> Option<u64> {
     match bits {
         64 => Some(0),

@@ -11,7 +11,7 @@ pub(super) use crate::process::read_memory as read;
 use crate::process::{ACCESS_MASK, query_region};
 use crate::{AppError, AppResult};
 
-const EXECUTE_SHIFT: u32 = 4; // executable protection is plain << 4
+const EXECUTE_SHIFT: u32 = 4;
 
 const ALLOCATION_STEP: usize = 0x10000;
 const NEAR_TRIES: usize = 0x4000; // within rel32 reach
@@ -95,7 +95,6 @@ pub(super) fn protect(
         .map(|()| before)
 }
 
-// guard pages are one-shot
 pub(super) fn grants_execute(protection: PAGE_PROTECTION_FLAGS) -> bool {
     let executable =
         PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
@@ -104,7 +103,7 @@ pub(super) fn grants_execute(protection: PAGE_PROTECTION_FLAGS) -> bool {
 
 pub(super) fn without_execute(protection: PAGE_PROTECTION_FLAGS) -> PAGE_PROTECTION_FLAGS {
     let access = match protection.0 & ACCESS_MASK {
-        access if access == PAGE_EXECUTE.0 => PAGE_READONLY.0, // execute-only has no readable plain twin
+        access if access == PAGE_EXECUTE.0 => PAGE_READONLY.0,
         access => access >> EXECUTE_SHIFT,
     };
 
@@ -119,7 +118,6 @@ pub(super) fn is_read_execute(protection: PAGE_PROTECTION_FLAGS) -> bool {
     protection.0 & ACCESS_MASK == PAGE_EXECUTE_READ.0
 }
 
-// plain pages from address up to limit, within its region
 pub(super) fn allow_execute(process: HANDLE, address: usize, limit: usize) -> bool {
     let Some(region) = query_region(process, address) else {
         return false;

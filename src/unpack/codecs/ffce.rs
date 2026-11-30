@@ -2,11 +2,11 @@ use super::bitstream::{Bits, WordTags};
 use super::{DecodeError, Decoded};
 use super::{copy_match, declares_size, output_buffer};
 
-const HEADER: usize = 4; // the unpacked size
-const FLOOR_AFTER_LITERAL: u32 = 3; // codes below the floor reuse the last offset
+const UNPACKED_SIZE_HEADER: usize = 4;
+const FLOOR_AFTER_LITERAL: u32 = 3;
 const FLOOR_AFTER_MATCH: u32 = 2;
 const LOW_OFFSET_BITS: u32 = 6;
-const FAR_OFFSET: u32 = 0x781; // this far back: one byte longer
+const FAR_OFFSET: u32 = 0x781;
 const FARTHER_OFFSET: u32 = 0x8001;
 
 pub(crate) fn decompress(source: &[u8], size: usize) -> Decoded<Vec<u8>> {
@@ -15,7 +15,7 @@ pub(crate) fn decompress(source: &[u8], size: usize) -> Decoded<Vec<u8>> {
         return Ok(Vec::new());
     }
 
-    let mut bits = WordTags::new(source, HEADER);
+    let mut bits = WordTags::new(source, UNPACKED_SIZE_HEADER);
     let mut output = output_buffer(size)?;
     let mut last_offset = 0u32;
     let mut floor = FLOOR_AFTER_LITERAL;
@@ -78,7 +78,7 @@ fn fibonacci(bits: &mut impl Bits) -> Decoded<u32> {
             previous.checked_add(current).ok_or(DecodeError::Corrupt)?,
         );
         if bits.bit()? == 1 {
-            return Ok(value); // two ones in a row end the code
+            return Ok(value);
         }
     }
 }

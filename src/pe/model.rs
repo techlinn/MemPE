@@ -83,7 +83,7 @@ pub(crate) struct SectionModel {
     pub(crate) raw_pointer: u32,
     pub(crate) raw_size: u32,
     pub(super) characteristics: u32,
-    pub(super) span: u32, // mapped size, section aligned
+    pub(super) span: u32,
 }
 
 pub(crate) struct PeModel {
@@ -150,7 +150,7 @@ impl ImportDescriptor {
     }
 
     pub(crate) fn ends_table(&self) -> bool {
-        self.name == 0 || self.iat == 0 // where the loader stops
+        self.name == 0 || self.iat == 0
     }
 }
 
@@ -203,7 +203,7 @@ impl SectionModel {
     pub(crate) fn mapped_size(&self) -> u32 {
         match self.virtual_size {
             0 => self.raw_size,
-            size => size, // raw past VirtualSize dropped
+            size => size,
         }
     }
 
@@ -233,6 +233,10 @@ impl SectionModel {
     pub(crate) fn is_data(&self) -> bool {
         !self.is_executable()
             && self.characteristics & (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE) != 0
+    }
+
+    pub(crate) fn can_hold_data(&self) -> bool {
+        self.is_data() || (self.is_executable() && self.is_writable())
     }
 
     pub(crate) fn name(&self) -> &[u8; 8] {
@@ -326,7 +330,6 @@ impl PeModel {
         write_u32(bytes, offset.checked_add(4)?, u32::try_from(size).ok()?).ok()
     }
 
-    // true when the entry held anything, even one field
     pub(crate) fn clear_directory(&self, bytes: &mut [u8], index: usize) -> bool {
         let entry = self
             .directory_offset(index)

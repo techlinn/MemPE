@@ -18,14 +18,14 @@ use crate::unpack::{PackerReport, Part};
 
 const MAX_REGIONS: usize = 4_096;
 const MAX_REGION: usize = 0x1_0000;
-const MAX_STRETCH: usize = 64; // instructions themida spends on one of the program's
+const MAX_STRETCH: usize = 64;
 const UNMUTATED_SECTION: &[u8; 8] = b".unmut\0\0";
 
 pub(super) struct Rewrite {
     site: usize,
     entry: u64,
     limit: usize,
-    exact: bool, // limit is where the mutated code jumps back to
+    exact: bool,
     code: Vec<Instruction>,
     padding: BTreeSet<u64>,
     chunks: usize,
@@ -164,7 +164,7 @@ fn found(
     for site in entries.into_iter().take(MAX_REGIONS) {
         let at = runner.base + site as u64;
         let Some(entry) = runner.trampoline_target(at, &tail) else {
-            continue; // none for a virtual machine
+            continue;
         };
         regions.trampolines.insert(site);
 
@@ -207,7 +207,7 @@ pub(super) fn entries(
         .map(|branch| branch.site);
 
     let starts_with_jump =
-        |at: &usize| aligned_or_after_int3(restored, *at) && jumps_into(restored, *at, &tail); // sweep can skip an entry jmp
+        |at: &usize| aligned_or_after_int3(restored, *at) && jumps_into(restored, *at, &tail);
     let starting = packed
         .code
         .iter()
@@ -319,7 +319,7 @@ fn fitted(
                 );
                 let best = next.entry(grown + delta).or_insert_with(|| entry.clone());
                 if entry.0 < best.0 {
-                    *best = entry; // the fewest departures from the program's habits
+                    *best = entry;
                 }
             }
         }
@@ -341,13 +341,13 @@ fn fitted(
         ..*rewrite
     };
     let (bytes, _) = trimmed(&fits, probe.bits, probe.base)?;
-    (bytes.len() == room).then_some(laid) // branch sizes moved with the code
+    (bytes.len() == room).then_some(laid)
 }
 
 struct Choice {
-    at: usize, // index in the block's code
+    at: usize,
     equals: Vec<Instruction>,
-    flag_free: Vec<Instruction>, // equal but for flags
+    flag_free: Vec<Instruction>,
 }
 
 struct CleanBlock {
@@ -380,7 +380,7 @@ fn simplify_block(
                 .iter_mut()
                 .chain(&mut simplified.alternatives)
                 .chain(&mut simplified.flag_free)
-                .for_each(|insn| style.apply(insn)); // themida re-encodes the instructions it keeps
+                .for_each(|insn| style.apply(insn));
             if let [only] = simplified.code[..] {
                 choices.push(Choice {
                     at: clean.len(),
@@ -436,12 +436,11 @@ fn flags_set_after(body: &Body, pieces: &BTreeMap<u64, Piece>, start: u64, from:
 
 #[derive(Default)]
 struct Reached {
-    cost: (usize, usize), // instructions, then chunks matched with dead flags
+    cost: (usize, usize),
     from: usize,
     stretch: Simplified,
 }
 
-// themida may run several instructions through one block
 fn segmented(probe: &Probe<'_>, code: &[Instruction], habits: &Habits) -> Option<Vec<Simplified>> {
     if let Some(whole) = simplify(probe, code, habits) {
         return Some(vec![whole]);
@@ -452,7 +451,7 @@ fn segmented(probe: &Probe<'_>, code: &[Instruction], habits: &Habits) -> Option
     let settled = probe.settled(code);
     for end in 1..=code.len() {
         if end < code.len() && !settled[end - 1] {
-            best.push(None); // themida's temporaries are still live here
+            best.push(None);
             continue;
         }
         let mut found: Option<Reached> = None;
@@ -664,7 +663,7 @@ pub(super) fn region(
     let padding = function
         .is_none()
         .then(|| padding_after(image, site))
-        .flatten(); // themida's fill
+        .flatten();
     let bound = [function, next, padding]
         .into_iter()
         .flatten()
@@ -673,7 +672,7 @@ pub(super) fn region(
     let code_end = if [function, padding].contains(&Some(bound)) {
         Some(bound)
     } else if next == Some(bound) {
-        Some(padded_from(image, site + REL32_LEN, bound)) // themida fills code, not padding
+        Some(padded_from(image, site + REL32_LEN, bound))
     } else {
         None
     };
@@ -725,7 +724,7 @@ pub(super) fn referenced_starts(
 
     let referenced = branches
         .iter()
-        .filter(|branch| !in_fill(branch.site)) // random fill decodes as branches
+        .filter(|branch| !in_fill(branch.site))
         .map(|branch| branch.target);
 
     referenced.chain(entries.iter().copied()).collect()

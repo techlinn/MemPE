@@ -276,7 +276,7 @@ pub(crate) fn linker_bounds(restored: &[u8], model: &PeModel, code: usize) -> Op
 
     let all_code_covered = match model.kind {
         PeKind::Pe32 => {
-            data == Some(code_end) || !code_reaches_past(restored, model, start..code_end, end) // go's base of data is .data, fsg keeps its own value
+            data == Some(code_end) || !code_reaches_past(restored, model, start..code_end, end)
         }
         PeKind::Pe32Plus => {
             let functions = runtime_functions(restored, model);
@@ -512,7 +512,6 @@ pub(crate) fn cut_tail(restored: &mut Vec<u8>, model: &PeModel, from: usize) -> 
     Some(dropped)
 }
 
-// linkers zero the headers past the section table
 pub(crate) fn clear_header_slack(restored: &mut [u8]) -> bool {
     let Ok(image) = parse_memory_image(restored) else {
         return false;
@@ -557,7 +556,7 @@ fn free_header_slot(restored: &mut [u8], model: &PeModel, slot: Range<usize>) ->
         start < slot.end && slot.start < start.saturating_add(bound.size() as usize)
     });
     if stale {
-        model.clear_directory(restored, BOUND_IMPORT_DIRECTORY); // pack time data, stale now
+        model.clear_directory(restored, BOUND_IMPORT_DIRECTORY);
     }
 
     restored.get_mut(slot)?.fill(0);

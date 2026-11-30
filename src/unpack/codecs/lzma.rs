@@ -6,7 +6,7 @@ const PROBABILITY_START: u16 = 1 << (PROBABILITY_BITS - 1);
 const MOVE_BITS: u32 = 5;
 const TOP: u32 = 1 << 24;
 const STATES: usize = 12;
-const LITERAL_STATES: usize = 7; // below: came after a literal
+const LITERAL_STATES: usize = 7;
 const POSITION_STATE_BITS: u32 = 4;
 const POSITION_STATES: usize = 1 << POSITION_STATE_BITS;
 const LITERAL_CODER_SIZE: usize = 0x300;
@@ -21,10 +21,10 @@ const SLOT_BITS: u32 = 6;
 const FIRST_SLOT_WITH_BITS: u32 = 4;
 const END_SLOT_MODEL: u32 = 14;
 const ALIGN_BITS: u32 = 4;
-const SPECIAL_POSITIONS: usize = 115; // 114 models plus one below
+const SPECIAL_POSITIONS: usize = 115;
 const MIN_MATCH: usize = 2;
 const END_MARKER: u32 = u32::MAX;
-const LITERAL_CONTEXTS: u8 = 9; // (pb * 5 + lp) * 9 + lc
+const LITERAL_CONTEXTS: u8 = 9;
 const LITERAL_POSITIONS: u8 = 5;
 const PACKED_PROPERTY_LIMIT: u8 = LITERAL_CONTEXTS * LITERAL_POSITIONS * (MAX_POSITION_BITS + 1);
 
@@ -176,7 +176,7 @@ impl LengthDecoder {
 
 struct History {
     state: usize,
-    repeats: [usize; 4], // distances, one less than the bytes back
+    repeats: [usize; 4],
 }
 
 struct Models {
@@ -268,7 +268,6 @@ impl Models {
         self.repeat_lengths.decode(range, position_state).map(Some)
     }
 
-    // none: the end marker
     fn new_match(
         &mut self,
         range: &mut RangeDecoder<'_>,
@@ -320,7 +319,6 @@ pub(crate) fn decompress(source: &[u8], properties: &Properties, size: usize) ->
         && properties.literal_position <= MAX_POSITION_BITS
         && properties.position <= MAX_POSITION_BITS;
     if !valid {
-        // mpress allows lc up to 8
         return Err(DecodeError::Corrupt);
     }
 

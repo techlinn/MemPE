@@ -4,9 +4,9 @@ mod execute_trap;
 mod handler_setup;
 mod hide_debugger;
 mod injected_handler;
+mod packer_windows;
 mod remote_memory;
 mod spawn;
-mod splash_screen;
 mod stop_point;
 mod syscall_hooks;
 mod system_files;
@@ -31,8 +31,8 @@ use windows::Win32::System::Threading::{
 
 use self::debug_loop::Debuggee;
 use self::execute_trap::Trap;
+use self::packer_windows::PackerWindows;
 use self::spawn::ChildProcess;
-use self::splash_screen::Splash;
 use self::stop_point::Image;
 pub(crate) use self::stop_point::{Reached, Stop};
 use crate::packers::LayoutBasis;
@@ -48,7 +48,7 @@ const EVENT_WAIT_MS: u32 = 100;
 #[derive(Clone, Copy)]
 pub(crate) enum Method {
     Debugger,
-    InjectedHandler, // vmp sees any debugger
+    InjectedHandler,
 }
 
 pub(crate) struct Session {
@@ -58,14 +58,14 @@ pub(crate) struct Session {
     pub(crate) basis: LayoutBasis,
     pub(crate) method: Method,
     pub(crate) elapsed: Duration,
-    pub(crate) splash_clicked: bool,
+    pub(crate) windows_answered: usize,
 }
 
 struct Stopped {
     stop: Stop,
     span: Range<usize>,
     basis: LayoutBasis,
-    splash_clicked: bool,
+    windows_answered: usize,
 }
 
 impl Session {
@@ -86,7 +86,7 @@ impl Session {
 
     pub(crate) fn entry_point(&self) -> Option<EntryPointRva> {
         match self.stop.reached {
-            Reached::EntryPoint if self.basis == LayoutBasis::NoPacker => None, // the file's own entry
+            Reached::EntryPoint if self.basis == LayoutBasis::NoPacker => None,
             Reached::EntryPoint => EntryPointRva::observed(self.stop.rva),
             Reached::ThroughPacker => EntryPointRva::handed_over(self.stop.rva),
         }
@@ -102,7 +102,6 @@ pub(crate) fn launch(path: &Path, timeout: Duration) -> AppResult<Session> {
     })
 }
 
-// outer: nothing started; inner: never stopped
 fn start(path: &Path, timeout: Duration) -> AppResult<AppResult<Session>> {
     let started = Instant::now();
     let subject = Subject::read(path)?;
@@ -146,7 +145,7 @@ fn start(path: &Path, timeout: Duration) -> AppResult<AppResult<Session>> {
         basis: stopped.basis,
         method,
         elapsed: started.elapsed(),
-        splash_clicked: stopped.splash_clicked,
+        windows_answered: stopped.windows_answered,
     }))
 }
 
@@ -215,14 +214,14 @@ fn stop_with_injected_handler(
 ) -> AppResult<Stopped> {
     let (handler, mut image) = handler_setup::run(child, library, kind, deadline)?;
     let _lead = PriorityLead::over(child);
-    let mut splash = Splash::new(child.pid);
-    let stop = handler.wait_for_stop(child, &mut image, &mut splash, deadline)?;
+    let mut windows = PackerWindows::new(child.pid);
+    let stop = handler.wait_for_stop(child, &mut image, &mut windows, deadline)?;
 
     Ok(Stopped {
         stop,
         span: image.span,
         basis: image.basis,
-        splash_clicked: splash.clicked,
+        windows_answered: windows.count(),
     })
 }
 
@@ -270,7 +269,7 @@ fn image_size(process: HANDLE, base: usize) -> AppResult<usize> {
 
 struct HostedDll {
     identity: FileIdentity,
-    mapped_as: Option<String>, // device path, none off a drive letter
+    mapped_device_path: Option<String>,
 }
 
 impl HostedDll {
@@ -281,13 +280,13 @@ impl HostedDll {
         let identity = FileIdentity::of(HANDLE(file.as_raw_handle()))
             .ok_or_else(|| AppError::new(format!("could not identify {}", path.display())))?;
 
-        let mapped_as = std::path::absolute(path)
+        let mapped_device_path = std::path::absolute(path)
             .ok()
             .and_then(|full| DriveMap::read().to_device(full.to_str()?));
 
         Ok(Self {
             identity,
-            mapped_as,
+            mapped_device_path,
         })
     }
 
@@ -296,12 +295,12 @@ impl HostedDll {
             return FileIdentity::of(file) == Some(self.identity);
         }
 
-        let Some(wanted) = &self.mapped_as else {
+        let Some(wanted) = &self.mapped_device_path else {
             return false;
         };
 
         crate::process::mapped_file_name(process, base)
-            .is_some_and(|path| path.eq_ignore_ascii_case(wanted)) // no file handle in the event
+            .is_some_and(|path| path.eq_ignore_ascii_case(wanted))
     }
 }
 
@@ -372,11 +371,11 @@ impl Threads {
     fn track(&mut self, event: &DEBUG_EVENT) {
         match event.dwDebugEventCode {
             CREATE_PROCESS_DEBUG_EVENT => {
-                let thread = unsafe { event.u.CreateProcessInfo }.hThread; // SAFETY: the event code picked this union member
+                let thread = unsafe { event.u.CreateProcessInfo }.hThread;
                 self.0.insert(event.dwThreadId, thread);
             }
             CREATE_THREAD_DEBUG_EVENT => {
-                let thread = unsafe { event.u.CreateThread }.hThread; // SAFETY: the event code picked this union member
+                let thread = unsafe { event.u.CreateThread }.hThread;
                 self.0.insert(event.dwThreadId, thread);
             }
             EXIT_THREAD_DEBUG_EVENT => {

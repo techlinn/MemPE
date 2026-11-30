@@ -203,7 +203,6 @@ fn section_headers(output: &[u8], model: &PeModel) -> AppResult<Vec<usize>> {
         .collect()
 }
 
-// packers leave their own flags, the entry's section ran code
 fn mark_entry_section_code(output: &mut [u8], model: &PeModel) -> AppResult<()> {
     let entry = read_u32(output, model.entry_point_offset)?;
     if entry == 0 {

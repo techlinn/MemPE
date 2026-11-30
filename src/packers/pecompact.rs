@@ -35,12 +35,12 @@ const SIGNATURE: &[u8] = b"PEC2"; // in PointerToRelocations
 const SIGNATURE_OFFSET: usize = 0x18;
 const BUILD_OFFSET: usize = 0x1C;
 const HANDLER_BODY: &str = hex("8B 54 24 04 8B 52 0C C6 02 E9 83 C2 05 2B CA 89 4A FC 33 C0 C3"); // patches faulting insn to jmp loader
-const HANDLER_PREFIX: usize = 0x0E; // 3 insns before body
+const HANDLER_PREFIX: usize = 0x0E;
 const STUB_CODE: usize = 0x18;
 const ENTRY_STUB: &str = hex("B8 ?? ?? ?? ?? 50 64 FF 35 00 00 00 00"); // mov eax, handler / push / push fs:[0]
-const STUB_REBASED: usize = 5; // rebased operand
+const STUB_REBASED: usize = 5;
 const STUB_MARKERS: [&[u8]; 2] = [b"PECompact2\0", b"PEC2\0"];
-const LOADER_INFO_SIZE: usize = 0x24; // precedes handler
+const LOADER_INFO_SIZE: usize = 0x24;
 const LOADER_PACKED: usize = 0x00;
 const LOADER_SIZE: usize = 0x04;
 const LOADER_ENTRY: usize = 0x08;
@@ -48,9 +48,9 @@ const LOADER_DECODER: usize = 0x0C;
 const HOST_INFO_SIZES: Range<usize> = 0x50..0x100;
 const HOST_IMAGE_BASE: usize = 0x04;
 const HOST_ENTRY: usize = 0x0C;
-const HOST_DECODERS: usize = 0x30; // before the host info
+const HOST_DECODERS: usize = 0x30;
 const HOST_IMPORTS: usize = 0x34;
-const HOST_OVERFLOWS: usize = 0x4C; // before the host info
+const HOST_OVERFLOWS: usize = 0x4C;
 const HOST_RELOCATIONS: usize = 0x38;
 const HOST_BLOCK_COUNT: usize = 0x3C;
 const HOST_STUB: usize = 0x40;
@@ -61,12 +61,12 @@ const BLOCK_LENGTH: usize = 0x08;
 const BLOCK_ORIGINAL_LENGTH: usize = 0x0C;
 const BLOCK_FLAGS: usize = 0x10;
 const BLOCK_EXTRA: usize = 0x12;
-const BLOCK_OVERFLOW: usize = 0x14; // spill outside section
+const BLOCK_OVERFLOW: usize = 0x14;
 const BLOCK_OVERFLOW_INDEX: usize = 0x18;
 const BLOCK_DECODER: usize = 0x1A;
 const MAX_BLOCKS: usize = 1_024;
-const MERGED: u16 = 0x0002; // appended to the first section
-const FILTERED: u16 = 0x0008; // calls and jumps made absolute
+const MERGED: u16 = 0x0002;
+const FILTERED: u16 = 0x0008;
 const ENCODED: u16 = 0x0010;
 const MARKED: u16 = 0x0200; // call bytes that looked like marks
 const MAX_MARKS: usize = 1 << 20;
@@ -79,16 +79,16 @@ const SWAP_BYTES: &str = hex("C1 E3 10 81 E2 00 FF 00 00"); // shl ebx, 16 / and
 const CRC32_POLYNOMIAL: &str = hex("35 20 83 B8 ED"); // xor eax, 0EDB88320h
 const ELF_HASH_MASK: &str = hex("25 00 00 00 F0"); // and eax, 0F0000000h
 const MAX_DECODERS: usize = 16;
-const STORED_HEADER: usize = 4; // u32 length
+const STORED_HEADER: usize = 4;
 const CHECKSUM_SIZE: usize = 4;
-const LZMA_PROPERTIES: usize = 4; // after the unpacked size
-const LZMA_STREAM: usize = 9; // properties byte and dictionary size
+const LZMA_PROPERTIES: usize = 4;
+const LZMA_STREAM: usize = 9;
 const LZMA_SIZE_FIELD: usize = 8;
 const LEGACY_LZMA_SIZE: usize = 4; // 2.3: probability size first
 const LEGACY_LZMA_PROPERTIES: usize = 12; // then pb, lp, lc
 const LEGACY_LZMA_STREAM: usize = 15;
 const MARK_SIZE: usize = 2;
-const MARK_ENTRY: usize = 4; // u32 rva, zero ends the list
+const MARK_ENTRY: usize = 4;
 const DECODER_ENTRY: usize = 4;
 const COMPRESSORS: [Codec; 6] = [
     Codec::Ffce,
@@ -153,7 +153,7 @@ fn original_code(image: &PeImage<'_>, base: usize) -> Option<Vec<Range<usize>>> 
             .sections
             .iter()
             .map(|section| section.range())
-            .filter(|section| section.start < loader.start) // stub in program code
+            .filter(|section| section.start < loader.start)
             .collect(),
     )
 }
@@ -166,7 +166,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         .get(header.checked_add(SIGNATURE_OFFSET)?..)?
         .starts_with(SIGNATURE);
     let handler = find_handler(image.bytes(), model).is_some();
-    (tagged || handler).then_some(())?; // tag optional
+    (tagged || handler).then_some(())?;
 
     let build = match tagged {
         true => read_u32(image.bytes(), header + BUILD_OFFSET).unwrap_or(0),
@@ -252,7 +252,7 @@ fn restore(
         &mut restored,
         model,
         packed,
-        original.as_deref().unwrap_or(image.bytes()), // delta list left in place
+        original.as_deref().unwrap_or(image.bytes()),
     );
     report.record(Part::Relocations, relocations);
 
@@ -417,7 +417,7 @@ fn write_section_table(
     report: &mut PackerReport,
 ) {
     let Some(sections) = sections else {
-        report.lost(Part::SectionFlags); // all sections made writable
+        report.lost(Part::SectionFlags);
         return;
     };
 
@@ -461,7 +461,7 @@ impl PackedImage {
 
     fn from_memory(image: &PeImage<'_>) -> Option<Self> {
         let packed = Self::load(image.bytes().to_vec(), image.model(), image.model(), true)?;
-        packed.tables_fit_image().then_some(packed) // no file to check the base against
+        packed.tables_fit_image().then_some(packed)
     }
 
     fn tables_fit_image(&self) -> bool {
@@ -489,7 +489,7 @@ impl PackedImage {
 
     fn load(mapped: Vec<u8>, layout: &PeModel, memory: &PeModel, in_memory: bool) -> Option<Self> {
         (layout.kind == PeKind::Pe32).then_some(())?;
-        let handler = find_handler(&mapped, layout)?; // by its body, entry stubs vary
+        let handler = find_handler(&mapped, layout)?;
         let info = handler.checked_sub(LOADER_INFO_SIZE)?;
         let field =
             |offset: usize| Some(read_u32(&mapped, info.checked_add(offset)?).ok()? as usize);
@@ -503,7 +503,7 @@ impl PackedImage {
                 .map(|section| section.virtual_address().as_usize())
         };
         let original_end = holds_handler(memory)?;
-        (holds_handler(layout)? <= info).then_some(())?; // info block sits with its handler
+        (holds_handler(layout)? <= info).then_some(())?;
 
         let packed_loader = mapped.get(field(LOADER_PACKED)?..)?;
         let decoder = mapped.get(field(LOADER_DECODER)?..info)?;
@@ -610,7 +610,7 @@ impl PackedImage {
             data = match Codec::identify(decoder, &data) {
                 Some(Codec::Checksum) => unwrap_checksum(&data)?,
                 _ if position == 0 => decode_stream(decoder, &data, block.original_length)?,
-                _ => return None, // only checksums chain after the compressor
+                _ => return None,
             };
         }
 
@@ -625,7 +625,7 @@ impl PackedImage {
         let covered = self.mapped.get(saved..saved.checked_add(length)?)?;
         packed
             .get_mut(stub..stub.checked_add(length)?)?
-            .copy_from_slice(covered); // entry stub overwrote packed data
+            .copy_from_slice(covered);
 
         let merged = self.decoded_blocks(&packed)?;
         self.unmerged(&packed, &merged)
@@ -646,7 +646,7 @@ impl PackedImage {
                 .get(block.source..block.source.checked_add(inline)?)?
                 .to_vec();
             if block.overflow != 0 {
-                stream.extend_from_slice(self.overflow(block.overflow_index, block.overflow)?); // continues where the section ran out
+                stream.extend_from_slice(self.overflow(block.overflow_index, block.overflow)?);
             }
             let decoded = self.decode_block(block, &stream)?;
             merged
@@ -681,7 +681,7 @@ impl PackedImage {
                     .get_mut(rva..rva.checked_add(MARK_SIZE)?)?
                     .copy_from_slice(&block.extra.to_le_bytes());
             }
-            ended.then_some(())?; // list longer than the cap
+            ended.then_some(())?;
         }
 
         Some(merged)
@@ -759,7 +759,7 @@ impl PackedImage {
                 .filter(|piece| *piece > iat)
                 .min()
                 .unwrap_or(packed_end);
-            let base = file_base(restored, model)?; // the loader writes the running base there
+            let base = file_base(restored, model)?;
             let stored = code_stores_into(
                 restored,
                 base,
@@ -799,7 +799,7 @@ impl Codec {
                 word_tags: !has(BYTE_TAG_REFILL),
             })
         } else if stream.starts_with(jcalg1::MAGIC) {
-            Some(Self::Jcalg1) // the stub's decoder code outranks two stream bytes
+            Some(Self::Jcalg1)
         } else {
             None
         }
@@ -857,7 +857,7 @@ fn find_handler(bytes: &[u8], model: &PeModel) -> Option<usize> {
         })
         .collect::<Vec<_>>();
     bodies.sort_unstable();
-    bodies.dedup(); // sections may overlap
+    bodies.dedup();
 
     unique(bodies)?.checked_sub(HANDLER_PREFIX)
 }
@@ -930,7 +930,7 @@ fn leftover_names(
             .get(holder)?
             .split(|byte| !identifier(byte))
             .filter(|run| run.len() > HINT_SIZE)
-            .flat_map(|run| (0..=HINT_SIZE).filter_map(move |skip| run.get(skip..))) // a hint can read as letters
+            .flat_map(|run| (0..=HINT_SIZE).filter_map(move |skip| run.get(skip..)))
             .filter_map(|run| std::str::from_utf8(run).ok())
             .map(str::to_owned);
         names.extend(runs);
@@ -952,7 +952,7 @@ fn unwrap_checksum(stream: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn host_info(loader: &[u8], entry: usize) -> Option<usize> {
-    let distance = read_u32(loader, entry.checked_sub(4)?).ok()? as usize; // stored before the loader's entry
+    let distance = read_u32(loader, entry.checked_sub(4)?).ok()? as usize;
     let start = entry.checked_sub(distance)?;
     [Some(start), start.checked_sub(4)]
         .into_iter()
@@ -1014,7 +1014,7 @@ fn restore_relocations(
     let Some(start) = start else {
         model.clear_directory(restored, BASERELOC_DIRECTORY);
         return match model.dynamic_base(restored) {
-            true => Restoration::Lost, // stripped from exes by default
+            true => Restoration::Lost,
             false => Restoration::Absent,
         };
     };
@@ -1043,7 +1043,7 @@ fn restore_moved_tls(
     report.record(Part::Tls, tls);
 
     if placed && tls_points_past(restored, model, base, end) {
-        report.lost(Part::TlsPointers); // the copy describes the stub's template, index and callbacks
+        report.lost(Part::TlsPointers);
     }
 }
 
@@ -1169,13 +1169,13 @@ fn standard_relocations(bytes: &[u8], start: usize) -> Option<Vec<u8>> {
             table.extend_from_slice(&first.to_le_bytes());
 
             for delta in entries {
-                (!padded || delta == 0).then_some(())?; // another kind would read as padding too
+                (!padded || delta == 0).then_some(())?;
 
-                offset = offset.checked_add(u32::from(delta))?; // later entries store the distance
+                offset = offset.checked_add(u32::from(delta))?;
                 let entry = match u16::try_from(offset) {
                     Ok(offset) if offset <= RELOCATION_OFFSET_MASK => kind | offset,
                     _ => {
-                        padded = true; // padding entry runs past the page
+                        padded = true;
                         0
                     }
                 };

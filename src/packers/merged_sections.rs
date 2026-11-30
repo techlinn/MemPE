@@ -15,9 +15,9 @@ use crate::unpack::tables::{
     SectionKind, THUNK_SIZE, apply_listed_imports, clear_header_slack, code_stores_into,
     debug_entries, debug_timestamp, find_relocation_table, first_section_range, header_code_range,
     iat_span, lay_out_resources, linker_bounds, lowest_leaf_below, name_sections, pogo_parts,
-    pogo_sections, pogo_tls_directory, recover_directories, relocations_intact, repair_icon_groups,
-    replace_first_section, resource_layout, resource_leaf, restore_moved_resources, restore_tls,
-    security_cookie, split_merged_section, walk_resources,
+    pogo_sections, pogo_tls_directory, relocations_intact, repair_icon_groups,
+    replace_first_section, resource_layout, resource_leaf, restore_moved_resources,
+    restore_program_tables, security_cookie, split_merged_section, walk_resources,
 };
 use crate::unpack::x86::compiler_entry::vb6_data_start;
 use crate::unpack::x86::opcodes::{LEA, MODRM_DISP32, MODRM_DISP32_MASK, MOV_IMM_RM};
@@ -80,7 +80,6 @@ pub(super) struct Placed {
     pub(super) beneath: Vec<u8>,
 }
 
-// fsg and mew keep no section table
 pub(super) struct MergedImage {
     pub(super) name: PackerId,
     pub(super) version: &'static str,
@@ -198,7 +197,7 @@ fn restore_merged(image: &PeImage<'_>, origin: &Origin<'_>, merged: MergedImage)
     let section_starts = section_starts.map(|starts| {
         starts
             .into_iter()
-            .filter(|start| start.is_multiple_of(page)) // a stream that starts mid-page opens no section
+            .filter(|start| start.is_multiple_of(page))
             .collect::<Vec<_>>()
     });
 
@@ -467,7 +466,7 @@ impl Restore<'_> {
         }
 
         if has_blank_leaf(&self.restored, model) {
-            self.report.lost(Part::ResourceData); // fsg 2.0 zeroes DVCLAL and PACKAGEINFO
+            self.report.lost(Part::ResourceData);
         }
 
         SectionPlan {
@@ -480,25 +479,17 @@ impl Restore<'_> {
     fn repair_small_tables(&mut self, pogo: Option<&[CoffGroup]>) -> Option<()> {
         let (model, base, end) = (self.model, self.base, self.program.end);
 
-        let laid_out = 0..self.image_end; // fsg 1.x overwrites a group's tail
+        let laid_out = 0..self.image_end;
         let icons = repair_icon_groups(&mut self.restored, model, &laid_out);
         self.report.record(Part::IconGroups, icons);
 
-        let tls = restore_tls(
-            &mut self.restored,
-            model,
-            base,
-            end,
-            pogo.and_then(pogo_tls_directory),
-        );
-        self.report.record(Part::Tls, tls);
-
-        recover_directories(
+        restore_program_tables(
             &mut self.restored,
             model,
             base,
             end,
             &self.writable,
+            pogo.and_then(pogo_tls_directory),
             &mut self.report,
         );
 
@@ -586,7 +577,7 @@ pub(super) fn blank_program(packed: &[u8], program: &Range<usize>) -> Result<Vec
     image
         .get_mut(program.clone())
         .ok_or(DecodeError::Truncated)?
-        .fill(0); // streams cover initialized data only
+        .fill(0);
     Ok(image)
 }
 
@@ -850,7 +841,7 @@ fn stream_sections(
 
     let hints = SectionHints {
         code: Some(entry),
-        code_end: Some(bounds.map_or(entry_piece_end, |bounds| bounds.code_end)), // linkers put code first
+        code_end: Some(bounds.map_or(entry_piece_end, |bounds| bounds.code_end)),
         constants,
         relocations: relocation_bounds.map(|[start, _]| start),
         resources,
@@ -862,7 +853,7 @@ fn stream_sections(
             && evidence.writes_to(piece.start..piece.end, &code)
         {
             pieces.push(PlannedSection {
-                kind: SectionKind::Data, // the program writes it: data
+                kind: SectionKind::Data,
                 ..piece
             });
             continue;
@@ -883,7 +874,7 @@ fn stream_sections(
             continue;
         }
 
-        let written = first_written_page(evidence, &piece, page, entry); // writes after the entry mean merged data
+        let written = first_written_page(evidence, &piece, page, entry);
         let declared = declared_data.filter(|data| {
             data.is_multiple_of(page)
                 && *data > entry
@@ -923,7 +914,7 @@ fn code_kind(
 
     match (declared || ran_clean) && !evidence.written(piece.clone()) {
         true => SectionKind::Code,
-        false => SectionKind::WritableCode, // unknown or written: the superset
+        false => SectionKind::WritableCode,
     }
 }
 
@@ -1024,7 +1015,7 @@ fn last_iat_slot_written(memory: &[u8], original: &[u8], modules: &[ModuleImport
                 .len()
                 .checked_sub(1)
                 .and_then(|index| index.checked_mul(THUNK_SIZE))
-                .and_then(|offset| (module.first_thunk as usize).checked_add(offset)); // stubs fill slots in order
+                .and_then(|offset| (module.first_thunk as usize).checked_add(offset));
             let filled = last.and_then(|slot| read_u32(memory, slot).ok());
             let packed = last.and_then(|slot| read_u32(original, slot).ok());
 

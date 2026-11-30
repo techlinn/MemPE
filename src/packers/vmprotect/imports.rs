@@ -40,7 +40,7 @@ pub(super) struct Import {
     len: usize,
     flow: Flow,
     target: u64,
-    wrapper: bool, // read through a wrapper in vmp's virtual machine, not a stub
+    wrapper: bool,
     thunk: bool,
 }
 
@@ -48,7 +48,7 @@ pub(super) struct Rebuilt {
     pub(super) imports: PackerImports,
     pub(super) thunked: usize,
     pub(super) stranded: usize,
-    pub(super) unpatched: usize, // resolved, but no branch fits the site
+    pub(super) unpatched: usize,
 }
 
 #[derive(Clone)]
@@ -132,7 +132,7 @@ pub(super) struct Found {
     pub(super) vm_entries: BTreeSet<usize>,
     linked: HashSet<String>,
     pub(super) unresolved: Unresolved,
-    pub(super) sites: usize, // decoded branches into the stub section
+    pub(super) sites: usize,
     pub(super) placed_by_branches: usize,
 }
 
@@ -173,14 +173,14 @@ pub(super) fn site_exit(bytes: &[u8], origin: &Origin<'_>, bits: u32, at: usize)
         return exit;
     }
 
-    let back = (origin.base + at + REL32_LEN) as u64; // a wrapper returns where a call does
+    let back = (origin.base + at + REL32_LEN) as u64;
     match wrapper_called(bytes, origin, bits, at) {
         Some(_) => StubExit::Returns(back),
         None => StubExit::Unknown,
     }
 }
 
-type WrapperKey = (usize, usize, u64); // the bytes read, the wrapper
+type WrapperKey = (usize, usize, u64);
 
 thread_local! {
     static WRAPPERS: RefCell<HashMap<WrapperKey, Option<WrappedCall>>> = RefCell::new(HashMap::new());
@@ -190,7 +190,6 @@ pub(super) fn forget_wrappers() {
     WRAPPERS.with(|wrappers| wrappers.borrow_mut().clear());
 }
 
-// resource protection wraps some imports in the vm, one answer per wrapper
 fn wrapper_called(bytes: &[u8], origin: &Origin<'_>, bits: u32, at: usize) -> Option<WrappedCall> {
     (bytes.get(at) == Some(&CALL_REL32)).then_some(())?;
     let base = origin.base as u64;
@@ -248,7 +247,7 @@ pub(super) fn recover_imports(
     mut linked: HashSet<String>,
 ) -> Found {
     let bits = payload.bits;
-    let stubs = layout.stubs.clone().unwrap_or(layout.block.clone()); // stubs only, never mempe's sections
+    let stubs = layout.stubs.clone().unwrap_or(layout.block.clone());
     let base = origin.base as u64;
     let mut unresolved = Unresolved::default();
     let into_stub = |target: usize| stubs.contains(&target) && !covers(mutated, target);
@@ -262,7 +261,6 @@ pub(super) fn recover_imports(
         readings.borrow_mut().insert(at, fresh.clone());
         fresh
     };
-    // vmp's spare byte can swallow the next call
     let after_stub = |insn: &Instruction| {
         let site = usize::try_from(insn.ip().checked_sub(base)?).ok()?;
         let target = usize::try_from(insn.near_branch_target().checked_sub(base)?).ok()?;
@@ -478,7 +476,6 @@ pub(super) fn rebuild(
         }
     }
 
-    // a parked ret cleaned code still jumps to must survive
     let keeps_landing = |site: &Import| {
         (site.site + REL32_LEN..site.site + site.len).any(|at| landings.contains(&at))
     };
@@ -510,7 +507,7 @@ pub(super) fn rebuild(
         .collect();
     let unpatched = landing_kept.len() + direct.len() - patches.len();
     for (range, encoded) in patches {
-        restored[range].copy_from_slice(&encoded); // append only grows the image
+        restored[range].copy_from_slice(&encoded);
     }
 
     let rva = u32::try_from(iat_rva).ok()?;
@@ -592,11 +589,10 @@ fn slot_disp(kind: PeKind, base: usize, slot_rva: usize, end: usize) -> Option<i
 }
 
 struct Table {
-    slots: Vec<Option<u64>>, // None ends one module's run
+    slots: Vec<Option<u64>>,
     slot_of: HashMap<u64, usize>,
 }
 
-// msvc links the ucrt through api-ms-win-crt contracts
 fn table_layout(targets: &[u64], msvc: bool, exports: &ExportIndex) -> Table {
     let contract = |target: u64| {
         let mut contracts = exports
@@ -688,7 +684,7 @@ fn nop_or_junk(bytes: &[u8], readings: &[Result<Import, Option<Why>>]) -> Option
 }
 
 fn choose_by_landing(call: &Import, nop: &Import, targets: &HashSet<usize>) -> Option<Import> {
-    let after = call.site + REL32_LEN; // past an unconditional jump only a branch reaches code
+    let after = call.site + REL32_LEN;
     match (targets.contains(&after), targets.contains(&call.site)) {
         (false, _) => Some(call.clone()),
         (true, false) => Some(nop.clone()),
@@ -715,7 +711,7 @@ fn choose(readings: impl Iterator<Item = Result<Import, Option<Why>>>) -> Readin
             (same, site.len.cmp(&kept.len))
         });
         match against {
-            None | Some((true, Ordering::Less)) => chosen = Some(site), // shorter reading wins
+            None | Some((true, Ordering::Less)) => chosen = Some(site),
             Some((true, Ordering::Greater)) => {}
             Some(_) => conflict = true,
         }
@@ -743,7 +739,7 @@ fn candidate_starts(bytes: &[u8], at: usize, bits: u32) -> Vec<usize> {
 
     let mut starts = vec![at];
     if before(1).is_some_and(neutral) {
-        starts.push(at - 1); // neutral byte before call
+        starts.push(at - 1);
         if bits == 64 && before(2).is_some_and(|byte| REX.contains(&byte)) {
             starts.push(at - 2);
         }
@@ -813,7 +809,6 @@ fn place(
     })
 }
 
-// vmp pads a wrapper's call with a nop
 fn wrapper_site(
     bytes: &[u8],
     origin: &Origin<'_>,
@@ -838,7 +833,7 @@ fn wrapper_site(
 fn fits(flow: Flow, len: usize, bits: u32) -> bool {
     let wide = bits == 64;
     match flow {
-        Flow::Call | Flow::Jump => len == INDIRECT_LEN || (wide && len == INDIRECT_LEN + REX_LEN), // optional rex.w
+        Flow::Call | Flow::Jump => len == INDIRECT_LEN || (wide && len == INDIRECT_LEN + REX_LEN),
         Flow::Load(_) if wide => len == INDIRECT_LEN + REX_LEN,
         Flow::Load(reg) => len == INDIRECT_LEN || (len == LOAD_EAX_LEN && reg.number() == EAX),
     }
@@ -854,7 +849,7 @@ fn drop_overlaps(mut sites: Vec<Import>, unresolved: &mut Unresolved) -> Vec<Imp
             && site.site < end
         {
             clash[index] = true;
-            clash[owner] = true; // overlap drops both
+            clash[owner] = true;
         }
 
         let end = site.site + site.len;

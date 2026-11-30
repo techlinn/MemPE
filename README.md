@@ -31,7 +31,7 @@ Here it is on a UPX-packed crackme:
 
 ```text
 > mempe.exe upx_crackme.exe
-mempe 0.8.0
+mempe 0.9.0
 [*] stopped at oep 0x00002700 (50 ms)
 [*] upx_crackme.exe pid 29380 x64
 [+] detected UPX 5.30

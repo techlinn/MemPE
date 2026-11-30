@@ -154,7 +154,7 @@ pub(crate) fn pogo_sections(
             .to_vec()
     };
 
-    let mut sections: Vec<(usize, usize, Vec<Vec<u8>>)> = Vec::new(); // start, end of its parts, part names
+    let mut sections: Vec<(usize, usize, Vec<Vec<u8>>)> = Vec::new();
     for part in parts.iter().filter(|part| part.rva < end) {
         let stop = part.rva.checked_add(part.size)?.min(end);
         let name = prefix(&part.name);
@@ -202,12 +202,12 @@ pub(crate) fn pogo_sections(
     }
 
     let last = sections.last()?;
-    let tail = last.1.checked_next_multiple_of(alignment)?; // linker writes .reloc last, no parts
+    let tail = last.1.checked_next_multiple_of(alignment)?;
     if tail < end {
         pieces.last_mut()?.end = tail;
         let (name, kind) = match tail_holds_relocations(restored, model, tail, end) {
             true => (*b".reloc\0\0", SectionKind::Relocations),
-            false => ([0; 8], SectionKind::WritableCode), // not from the linker's groups
+            false => ([0; 8], SectionKind::WritableCode),
         };
         pieces.push(PlannedSection {
             name,

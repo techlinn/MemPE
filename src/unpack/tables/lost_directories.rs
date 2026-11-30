@@ -18,14 +18,14 @@ const LOAD_CONFIG_COOKIE_PE32: usize = 0x3C;
 const LOAD_CONFIG_COOKIE_PE32_PLUS: usize = 0x58;
 const LOAD_CONFIG_HANDLERS_PE32_PLUS: usize = 0x60;
 const LOAD_CONFIG_HANDLERS_END_PE32_PLUS: usize = 0x70;
-const LOAD_CONFIG_VERSION_OFFSET: usize = 8; // linkers leave it zero
+const LOAD_CONFIG_VERSION_OFFSET: usize = 8;
 const LOAD_FLAGS_SIZE: usize = 2;
 pub(super) const MAX_LOAD_CONFIG_SIZE: u32 = 0x400;
-const LOAD_CONFIG_DIRECTORY_SIZE: usize = 0x40; // msvc PE32 value
-const LOAD_CONFIG_THROUGH_HANDLERS: u32 = 0x48; // the size is gone, this much is known to be there
+const LOAD_CONFIG_DIRECTORY_SIZE: usize = 0x40;
+const LOAD_CONFIG_THROUGH_HANDLERS: u32 = 0x48;
 const COOKIE_COMPLEMENT_DISTANCES: [usize; 2] = [4, 0x40]; // older crts, then the cache line aligned pair
 const MIN_COOKIE_READS: usize = 2;
-const RANDOM_BITS: std::ops::RangeInclusive<u32> = 4..=28; // a cookie is random, 1 and its complement are not
+const RANDOM_BITS: std::ops::RangeInclusive<u32> = 4..=28;
 pub(super) const FOUND_BY_SEARCH: &str = "search";
 const SEVERAL_CANDIDATES: &str = "several_candidates";
 const COOKIE_ESTIMATED: &str = "search_size_cookie_estimated";
@@ -118,7 +118,7 @@ fn rebase_handler_table(
         .filter(|table| base != linked_base && *table < end)
         .and_then(|table| u32::try_from(base + table).ok());
     if let Some(table) = stale {
-        let _ = write_u32(restored, handlers, table); // its relocation was stripped with the directory
+        let _ = write_u32(restored, handlers, table);
     }
 }
 
@@ -219,7 +219,7 @@ fn find_wiped_load_config(
             .get(*at..at.saturating_add(LOAD_CONFIG_COOKIE_PE32))
             .is_some_and(|head| head.iter().all(|byte| *byte == 0))
             && read_u32(bytes, at + LOAD_CONFIG_COOKIE_PE32)
-                .is_ok_and(|cookie| cookie.is_multiple_of(MODULE_ALIGNMENT)); // zero, plus the loader's fixup
+                .is_ok_and(|cookie| cookie.is_multiple_of(MODULE_ALIGNMENT));
         let table = read_u32(bytes, at + LOAD_CONFIG_HANDLERS_PE32).ok();
         let count = read_u32(bytes, at + LOAD_CONFIG_HANDLERS_PE32 + 4).unwrap_or(0);
         if !wiped || count == 0 {
@@ -228,9 +228,8 @@ fn find_wiped_load_config(
 
         table.and_then(rva_of).is_some_and(|table| {
             handlers_in_order(bytes, table, count, image)
-                && safe_handlers(bytes, table, count).is_some_and(|handlers| {
-                    handlers.iter().all(|handler| code(*handler as usize)) // handlers are code
-                })
+                && safe_handlers(bytes, table, count)
+                    .is_some_and(|handlers| handlers.iter().all(|handler| code(*handler as usize)))
         })
     }))
 }
@@ -263,7 +262,7 @@ fn find_security_cookie(bytes: &[u8], base: usize, image: &Range<usize>) -> Opti
 
         let (here, there) = (reads(at), reads(twin));
         match here.max(there) >= MIN_COOKIE_READS && here != there {
-            true => Some(if here > there { at } else { twin }), // guarded functions read the cookie
+            true => Some(if here > there { at } else { twin }),
             false => None,
         }
     });
@@ -276,7 +275,7 @@ pub(crate) fn safeseh_field(bytes: &[u8], model: &PeModel) -> Option<usize> {
 
     let rva = directory.rva().as_usize();
     let size = read_u32(bytes, rva).ok()?;
-    (size >= LOAD_CONFIG_THROUGH_HANDLERS).then_some(())?; // older structs end before the table
+    (size >= LOAD_CONFIG_THROUGH_HANDLERS).then_some(())?;
 
     rva.checked_add(LOAD_CONFIG_HANDLERS_PE32)
 }
@@ -409,7 +408,7 @@ fn find_load_config(bytes: &[u8], scan: &LoadConfigScan<'_>) -> Search<usize> {
             && read_u32(bytes, at.saturating_add(LOAD_CONFIG_TIMESTAMP_OFFSET)) == Ok(0)
             && tuning_fields_unset(bytes, *at, cookie_offset, width)
             && cookie_rva.is_some_and(|rva| {
-                rva.is_multiple_of(width) && scan.writable.iter().any(|range| range.contains(&rva)) // the crt writes it
+                rva.is_multiple_of(width) && scan.writable.iter().any(|range| range.contains(&rva))
             })
             && match kind {
                 PeKind::Pe32 => safeseh_fits(bytes, *at, scan),
@@ -452,7 +451,7 @@ fn x64_fields_fit(
     let pointer = |offset: usize| read_pointer(bytes, at.saturating_add(offset), PeKind::Pe32Plus);
     let no_handlers = size < LOAD_CONFIG_HANDLERS_END_PE32_PLUS
         || (pointer(LOAD_CONFIG_HANDLERS_PE32_PLUS) == Ok(0)
-            && pointer(LOAD_CONFIG_HANDLERS_PE32_PLUS + 8) == Ok(0)); // no safeseh on x64
+            && pointer(LOAD_CONFIG_HANDLERS_PE32_PLUS + 8) == Ok(0));
     let seeded = cookie
         .filter(|cookie| cookie.is_multiple_of(8))
         .and_then(|cookie| cookie.checked_sub(base))
@@ -472,7 +471,7 @@ fn safeseh_fits(bytes: &[u8], at: usize, scan: &LoadConfigScan<'_>) -> bool {
         return false;
     };
     if table == 0 || count == 0 {
-        return table == 0 && count == 0; // a table and its count come together
+        return table == 0 && count == 0;
     }
 
     let table = table as usize;
@@ -483,5 +482,5 @@ fn safeseh_fits(bytes: &[u8], at: usize, scan: &LoadConfigScan<'_>) -> bool {
     };
     rva_from(scan.base)
         .or_else(|| rva_from(scan.linked_base))
-        .is_some_and(|table| handlers_in_order(bytes, table, count, &scan.image)) // the loader searches it by halving
+        .is_some_and(|table| handlers_in_order(bytes, table, count, &scan.image))
 }

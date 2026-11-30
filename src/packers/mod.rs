@@ -25,31 +25,21 @@ const NAMED_BY_CONTENTS: &str = "contents";
 const UNPROVEN_FLAGS: &str = "unproven_rwx";
 const MAX_ENTRY_HOPS: usize = 8;
 
-const LOWEST_MODULE: usize = 0x10000; // nothing maps below 64 KiB
-
-fn resolved_import(value: usize, image: &Range<usize>) -> bool {
-    value >= LOWEST_MODULE && !image.contains(&value)
-}
-
 pub(crate) trait Packer: Sync {
     fn unpack(&self, image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked>;
 
-    /// program code rvas as mapped, before the stub ran
     fn original_code(&self, _image: &PeImage<'_>, _base: usize) -> Option<Vec<Range<usize>>> {
         None
     }
 
-    /// the stub asks the kernel about debuggers
     fn checks_debugger_directly(&self, _image: &PeImage<'_>) -> bool {
         false
     }
 
-    /// a stub routine in program code (mpress's import fixer)
     fn import_fixer(&self, _image: &PeImage<'_>) -> Option<usize> {
         None
     }
 
-    /// offset of the jmp rel32 to the program
     fn import_fixer_exit(&self, _code: &[u8]) -> Option<usize> {
         None
     }
@@ -73,7 +63,7 @@ const PACKERS: [&dyn Packer; 9] = [
     &themida::Themida,
     &vmprotect::Vmprotect,
     &code_virtualizer::CodeVirtualizer,
-]; // exact signatures first, wrappers last
+];
 
 pub(crate) fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     let metered = x86::metered(|| first_unpacked(image, origin));
@@ -132,7 +122,7 @@ pub(crate) struct ProgramLayout {
 impl ProgramLayout {
     pub(crate) fn entry_stub_in_code(&self) -> bool {
         self.basis == LayoutBasis::KnownPacker
-            && self.code.iter().any(|range| range.contains(&self.entry)) // pecompact starts its stub inside the program's code section
+            && self.code.iter().any(|range| range.contains(&self.entry))
     }
 }
 
@@ -185,7 +175,7 @@ fn program_code(
 ) -> (Vec<Range<usize>>, LayoutBasis) {
     let packer = PACKERS
         .iter()
-        .rev() // a wrapper's layout wins
+        .rev()
         .find_map(|packer| packer.original_code(image, base));
     if let Some(code) = packer {
         return (code, LayoutBasis::KnownPacker);
@@ -204,7 +194,7 @@ fn program_code(
 
     match beside_stub(&parts, entry) {
         Some(code) => {
-            let hops = entry_jumps(image.bytes(), entry); // the entry's own jumps lead on through the packer
+            let hops = entry_jumps(image.bytes(), entry);
             let program = code
                 .into_iter()
                 .filter(|range| !hops.iter().any(|hop| range.contains(hop)))
@@ -264,7 +254,7 @@ fn beside_stub(parts: &[SectionPart], entry: usize) -> Option<Vec<Range<usize>>>
         .collect();
 
     let first = parts.first()?;
-    let unpacked_into = first.range != stub.range && !first.on_disk; // empty on disk: filled at run time
+    let unpacked_into = first.range != stub.range && !first.on_disk;
     (unpacked_into || beside.iter().any(|part| part.executable))
         .then(|| beside.iter().map(|part| part.range.clone()).collect())
 }

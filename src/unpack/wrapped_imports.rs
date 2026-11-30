@@ -8,11 +8,10 @@ use crate::unpack::Origin;
 use crate::unpack::x86::branches::{fixed_address, is_near_immediate};
 use crate::unpack::x86::{Argument, WrappedCall};
 
-const MAX_COPIED: usize = 32; // the few instructions a hook's jump overwrote
+const MAX_COPIED: usize = 32;
 const TRAMPOLINE_WINDOW: [usize; 3] = [64, 32, 16];
 const MAX_HOPS: usize = 4;
 
-// the a and w resource lookups are their ex forms
 const SAME_AS: &[(&str, [Argument; 4], &str)] = &[
     (
         "FindResourceExA",
@@ -64,7 +63,6 @@ fn hooked_export(origin: &Origin<'_>, bits: u32, landing: u64) -> Option<u64> {
         .get(&hook)?
 }
 
-// where each export that opens with a jump ends up, none when two share it
 fn hook_ends(
     exports: &ExportIndex,
     memory: &ProcessMemory<'_>,
@@ -108,7 +106,7 @@ fn through_trampoline(
     for _ in 0..MAX_HOPS {
         let (copied, back) = copied_then_jump(memory, bits, at)?;
         match copied {
-            0 if exported(back) => return None, // a relay into another export is someone's hook, not the api
+            0 if exported(back) => return None,
             0 => at = back,
             _ => {
                 let api = back.checked_sub(copied as u64)?;
@@ -135,7 +133,7 @@ fn copied_then_jump(memory: &ProcessMemory<'_>, bits: u32, at: u64) -> Option<(u
             FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => {
                 return Some((copied, jump_target(&insn, memory, bits)?));
             }
-            _ => return None, // copied code holds no branch of its own
+            _ => return None,
         }
     }
     None

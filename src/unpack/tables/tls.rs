@@ -150,7 +150,7 @@ fn find_tls_by_template(
     let template = |at: usize, limit: usize| tls_template(bytes, at, kind, base, limit);
     let (start, stop) = template(copy, bytes.len())?;
     let wanted = bytes.get(start..stop)?;
-    wanted.iter().any(|byte| *byte != 0).then_some(())?; // zeros match any zeros
+    wanted.iter().any(|byte| *byte != 0).then_some(())?;
 
     unique(image.clone().step_by(SCAN_STEP).filter(|at| {
         *at != copy
@@ -188,7 +188,7 @@ fn find_tls_by_shape(
         let end = pointer(*at, TLS_END_FIELD).and_then(|end| end.checked_sub(base));
         let index = pointer(*at, TLS_INDEX_FIELD)
             .and_then(rva)
-            .filter(|index| writable.iter().any(|section| section.contains(index))); // the loader stores the index there
+            .filter(|index| writable.iter().any(|section| section.contains(index)));
         let callbacks = pointer(*at, TLS_CALLBACKS_FIELD);
 
         *at != copy

@@ -14,17 +14,16 @@ use crate::unpack::x86::opcodes::{CALL_REL32, JUMP_REL32, MAX_INSTRUCTION};
 use crate::unpack::x86::saves_context;
 use crate::unpack::{Origin, PackerId, PackerReport, Part, Unpacked, file_base};
 
-// cv packs nothing: marked blocks jump into its vm
 const NAME: PackerId = PackerId::CodeVirtualizer;
 const MAX_FLAGS_SAVE: usize = 16; // 4.0 pushes its return slot first
 const PROTECTED_MARKER: [u8; 32] = [
     0x92, 0x8E, 0x46, 0x40, 0xE7, 0x8A, 0x94, 0x37, 0x9C, 0xD8, 0x8C, 0xAF, 0x62, 0x75, 0x2A, 0xFE,
     0x6E, 0xD2, 0xBF, 0x0D, 0xF6, 0xE3, 0x22, 0x5B, 0xA9, 0xAB, 0xB8, 0x56, 0xF4, 0x24, 0xF9, 0x34,
-]; // 4.0 marks files it already protected
+];
 const MARKER_ALIGN: usize = 16;
-const MIN_FILLER: usize = 3; // a marked block's end becomes a run of same-register movs
-const FILLER_REACH: usize = 0x10000; // how far past its entry jump a block's filler may start
-const MIN_STEALTH_CALLS: usize = 256; // stealth area filler: dummy calls
+const MIN_FILLER: usize = 3;
+const FILLER_REACH: usize = 0x10000;
+const MIN_STEALTH_CALLS: usize = 256;
 const STEALTH_CALL_GAP: usize = 16; // argument load, the call, an x86 stack fix
 const LISTED_BLOCKS: usize = 16;
 
@@ -39,8 +38,8 @@ struct Entry {
 
 struct Machine {
     entries: Vec<Entry>,
-    strings: usize,              // string decryption calls
-    sections: Vec<Range<usize>>, // the sections holding the machine, when it has its own
+    strings: usize,
+    sections: Vec<Range<usize>>,
     marked: bool,
 }
 
@@ -56,7 +55,7 @@ fn find(image: &PeImage<'_>) -> Option<Machine> {
         .collect();
     let section_of = |at: usize| code.iter().find(|range| range.contains(&at));
 
-    let jumps: Vec<(Entry, usize)> = rel32_sites(bytes, &code, &[JUMP_REL32, CALL_REL32]) // a compressed machine is called
+    let jumps: Vec<(Entry, usize)> = rel32_sites(bytes, &code, &[JUMP_REL32, CALL_REL32])
         .filter_map(|(site, first)| {
             let machine = entry_jumps(bytes, first).last().copied().unwrap_or(first);
             (section_of(machine).is_some() && saves_flags_first(bytes, bits, first)).then_some((
@@ -101,7 +100,7 @@ fn find(image: &PeImage<'_>) -> Option<Machine> {
     let blocks: HashSet<usize> = entries.iter().map(|entry| entry.site).collect();
     entries.retain(|entry| {
         rel32_target(bytes, entry.site).is_none_or(|first| !blocks.contains(&first))
-    }); // calls to a virtualized function
+    });
 
     // a compressed vm block calls the decompressor first
     let bridged: HashMap<usize, usize> = entries
@@ -138,7 +137,7 @@ fn find(image: &PeImage<'_>) -> Option<Machine> {
         })
         .cloned()
         .collect();
-    entries.retain(|entry| !sections.iter().any(|range| range.contains(&entry.site))); // the machine's own jumps
+    entries.retain(|entry| !sections.iter().any(|range| range.contains(&entry.site)));
 
     let (strings, entries): (Vec<Entry>, Vec<Entry>) = entries.into_iter().partition(|entry| {
         entry
@@ -207,7 +206,7 @@ fn stealth_leftover(bytes: &[u8], code: &[Range<usize>]) -> bool {
     }
 
     calls.values_mut().any(|sites| {
-        sites.sort_unstable(); // section headers need not list sections in address order
+        sites.sort_unstable();
         let mut run = 1;
         sites.windows(2).any(|pair| {
             run = if pair[1] - pair[0] <= STEALTH_CALL_GAP {
@@ -273,12 +272,12 @@ fn unpack(image: &PeImage<'_>, _origin: &Origin<'_>) -> Option<Unpacked> {
     let mut restored = image.bytes().to_vec();
     let copied_into_code = model
         .directory(&restored, EXCEPTION_DIRECTORY)
-        .is_some_and(|table| in_code(model, table.rva().as_usize())); // a linker never puts it there
+        .is_some_and(|table| in_code(model, table.rva().as_usize()));
     if copied_into_code {
         let exceptions = restore_kept_exception_table(&mut restored, model);
         report.record(Part::Exceptions, exceptions);
     } else if let Some(exceptions) = point_at_kept_exception_table(&mut restored, model) {
-        report.record(Part::Exceptions, exceptions); // 4.0 copies it into a data section of its own
+        report.record(Part::Exceptions, exceptions);
     }
     describe(&machine, &mut report);
 
@@ -286,7 +285,7 @@ fn unpack(image: &PeImage<'_>, _origin: &Origin<'_>) -> Option<Unpacked> {
         Ok(unpacked) => unpacked,
         Err(refusal) => return Some(Unpacked::refused(NAME, None, refusal)),
     };
-    unpacked.findings.packer_ranges = machine.sections; // the program still enters them
+    unpacked.findings.packer_ranges = machine.sections;
     Some(unpacked)
 }
 

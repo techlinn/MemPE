@@ -93,7 +93,7 @@ impl Cpu<'_> {
                     }
                     _ => u128::from(self.get(insn, 1)?),
                 };
-                self.set_vector(insn, 0, low_bits(value)) // zero extends
+                self.set_vector(insn, 0, low_bits(value))
             }
             false => {
                 let value = low_bits(self.xmm_of(insn.op_register(1))?) as u64;
@@ -108,7 +108,7 @@ impl Cpu<'_> {
         if insn.op_kind(0) == OpKind::Register {
             let index = xmm_index(insn.op_register(0))?;
             let loaded = u128::from(self.get(insn, 1)?);
-            self.xmm[index] = (self.xmm[index] & !LOW) | loaded; // keeps upper half
+            self.xmm[index] = (self.xmm[index] & !LOW) | loaded;
             return Some(());
         }
 
@@ -127,10 +127,10 @@ impl Cpu<'_> {
         match (insn.op_kind(0), insn.op_kind(1)) {
             (OpKind::Register, OpKind::Register) => {
                 let index = xmm_index(insn.op_register(0))?;
-                self.xmm[index] = (self.xmm[index] & !lane) | source; // keeps upper lanes
+                self.xmm[index] = (self.xmm[index] & !lane) | source;
                 Some(())
             }
-            _ => self.set_vector(insn, 0, source), // a load zero extends
+            _ => self.set_vector(insn, 0, source),
         }
     }
 

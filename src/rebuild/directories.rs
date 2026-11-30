@@ -20,14 +20,14 @@ const APPLIED_RELOCATIONS: [u16; 5] = [
     RELOCATION_HIGH_ADJUST,
     RELOCATION_DIR64,
 ];
-const DIRECTORY_SIZE_FIELD: usize = 4; // in a data-directory entry
+const DIRECTORY_SIZE_FIELD: usize = 4;
 const SIZE_IGNORED_DIRECTORIES: [usize; 5] = [
     IMPORT_DIRECTORY,
     RESOURCE_DIRECTORY,
     TLS_DIRECTORY,
     IAT_DIRECTORY,
     DELAY_IMPORT_DIRECTORY,
-]; // loader ignores Size
+];
 
 const DIRECTORY_NAMES: [&str; DIRECTORY_COUNT] = [
     "Export",
@@ -147,7 +147,6 @@ fn relocations_are_walkable(
     let end = start.saturating_add(size as usize);
     let mut cursor = start;
 
-    // every block advances at least its header
     while cursor < end {
         let (Ok(page), Ok(block_size)) = (
             read_u32(output, cursor),

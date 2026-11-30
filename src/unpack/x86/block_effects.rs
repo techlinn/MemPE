@@ -10,16 +10,16 @@ use super::written_memory::Overlay;
 use super::x87::X87;
 
 const RANDOM_STATES: u64 = 16;
-const EDGES: [u64; 3] = [0xFF, 0xFFFF, 0xFFFF_FFFF]; // width boundaries
+const EDGES: [u64; 3] = [0xFF, 0xFFFF, 0xFFFF_FFFF];
 const EDGE_STATES: u64 = 2 * EDGES.len() as u64;
-const SMALL_STATES: u64 = 4; // division safe
+const SMALL_STATES: u64 = 4;
 const STATES: u64 = RANDOM_STATES + EDGE_STATES + SMALL_STATES;
 const MIN_CLEAN_STATES: usize = 8;
 const SMALL_VALUE_MASK: u64 = 0xFFFF;
-const LIVE_ABOVE: u64 = 0x1100; // caller frame, compared whole
+const LIVE_ABOVE: u64 = 0x1100;
 const BELOW: u64 = 0x1000;
 const SP_SPREAD: u64 = 16;
-const SP_STEP: u64 = 0x100; // keeps the alignment and esp, -16 reads
+const SP_STEP: u64 = 0x100;
 const MAX_CHANGED_BY_ONE: usize = 4;
 const PROBE_STACK_SIZE: u64 = LIVE_ABOVE + SP_SPREAD * SP_STEP + 2 * BELOW;
 
@@ -33,7 +33,7 @@ pub(crate) struct Probe<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FlagsAfter {
     Live,
-    Conditions, // carry, zero, sign and overflow: what jumps and adc read
+    Conditions,
     Dead,
 }
 
@@ -44,8 +44,8 @@ struct Outcome {
     xmm: [u128; 16],
     x87: X87,
     flags: u64,
-    live_stack: Vec<u8>, // sp..stack end
-    allocated: usize,    // bytes below start
+    live_stack: Vec<u8>,
+    allocated: usize,
     writes: BTreeMap<u64, u8>,
 }
 
@@ -105,7 +105,7 @@ impl Probe<'_> {
         flags: FlagsAfter,
     ) -> bool {
         self.agrees(expected, other, |ran, outcome| {
-            ran.same_outside_new_frame(outcome, flags) // frame holds junk
+            ran.same_outside_new_frame(outcome, flags)
         })
     }
 
@@ -154,7 +154,7 @@ impl Probe<'_> {
 
             for (after, insn) in settled.iter_mut().zip(code) {
                 if cpu.step_in_block(insn).is_none() {
-                    break; // what follows is not known from this state
+                    break;
                 }
                 let changed = (0..cpu.gpr_count())
                     .filter(|reg| *reg != RSP && cpu.gpr[*reg] != before[*reg])
@@ -188,7 +188,7 @@ impl Probe<'_> {
         clean
             .iter()
             .all(|offsets| *offsets == first)
-            .then_some(first) // and esp, -16 moves it by state
+            .then_some(first)
     }
 
     fn outcome(&self, code: &[Instruction], state: u64) -> Option<Outcome> {
@@ -196,11 +196,11 @@ impl Probe<'_> {
         let start = cpu.gpr[RSP];
         cpu.run_block(code)?;
         if cpu.gpr[RSP].abs_diff(start) > BELOW {
-            return None; // sp loaded
+            return None;
         }
 
         let live_from = usize::try_from(cpu.gpr[RSP].checked_sub(cpu.stack_base)?).ok()?;
-        let live_stack = cpu.stack.get(live_from..)?.to_vec(); // pushed live, popped dead
+        let live_stack = cpu.stack.get(live_from..)?.to_vec();
         let flags = cpu.eflags();
         let stack = cpu.stack_base..cpu.stack_base + PROBE_STACK_SIZE;
         let writes = cpu
@@ -228,15 +228,15 @@ impl Probe<'_> {
         cpu.unmapped = Some(stack.unmapped);
 
         cpu.stack.copy_from_slice(&stack.bytes);
-        cpu.set_eflags(random.next() & STATUS_FLAGS)?; // carry-in tells adc from add; abi keeps df clear
+        cpu.set_eflags(random.next() & STATUS_FLAGS)?;
         cpu.gpr[RSP] =
-            cpu.stack_base + PROBE_STACK_SIZE - LIVE_ABOVE - (state % SP_SPREAD) * SP_STEP; // a constant is no stack pointer
+            cpu.stack_base + PROBE_STACK_SIZE - LIVE_ABOVE - (state % SP_SPREAD) * SP_STEP;
         let kind = Kind::of(state);
         for reg in (0..cpu.gpr_count()).filter(|reg| *reg != RSP) {
             let value = match kind {
                 Kind::Xorshift => random.next(),
                 Kind::Edge(low, ones) => (random.next() & !low) | if ones { low } else { 0 },
-                Kind::Small if reg == RDX => 0, // the dividend's high half
+                Kind::Small if reg == RDX => 0,
                 Kind::Small => (random.next() & SMALL_VALUE_MASK) | 1,
             };
             cpu.gpr[reg] = match self.bits {
@@ -280,7 +280,7 @@ impl Cpu<'_> {
 
     fn step_in_block(&mut self, insn: &Instruction) -> Option<()> {
         match insn.flow_control() {
-            FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => self.step(insn), // a call counts as its push
+            FlowControl::Next | FlowControl::Call | FlowControl::IndirectCall => self.step(insn),
             _ => None,
         }
     }
@@ -289,7 +289,7 @@ impl Cpu<'_> {
 struct FilledStack {
     unmapped: u64,
     bytes: Vec<u8>,
-    random: Xorshift, // where the sequence goes on from
+    random: Xorshift,
 }
 
 fn filled_stack(state: u64) -> Option<(&'static FilledStack, Xorshift)> {
@@ -321,7 +321,7 @@ impl Xorshift {
     }
 
     fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13; // xorshift64
+        self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0

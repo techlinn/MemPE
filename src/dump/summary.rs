@@ -6,7 +6,7 @@ use crate::capture::{CapturedImage, HiddenRejections, MainBaseConflict, SkippedI
 use crate::dump::output_folder::WrittenFile;
 use crate::pe::{ExportStats, PeKind};
 use crate::rebuild::{RebuildCounts, RebuildInfo};
-use crate::unpack::State;
+use crate::unpack::{PackerId, State};
 
 pub(crate) struct FileReport {
     pub(crate) base: usize,
@@ -104,9 +104,9 @@ pub(crate) struct DumpSummary {
 
 pub(crate) struct CaptureCounts {
     pub(crate) executable_non_image_allocations: usize,
-    pub(crate) headerless_live_code: Vec<usize>,
+    pub(crate) headerless_live_code_bases: Vec<usize>,
     pub(crate) unscanned_bytes: usize,
-    pub(crate) locked_bytes: usize, // no access, and the snapshot would not lift it
+    pub(crate) locked_bytes: usize,
     pub(crate) skipped: SkippedImages,
     pub(crate) raw_bytes_skipped: usize,
     pub(crate) hidden_rejected: HiddenRejections,
@@ -254,7 +254,11 @@ impl DumpSummary {
             .resource_protection
             .saturating_add(usize::from(info.resource_protection));
 
-        if let Some(packer) = &rebuild.packer {
+        if let Some(packer) = rebuild
+            .packer
+            .as_ref()
+            .filter(|packer| packer.packer != PackerId::Unidentified)
+        {
             self.partly_unpacked = self
                 .partly_unpacked
                 .saturating_add(usize::from(packer.has(State::Failed)));

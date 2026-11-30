@@ -24,7 +24,7 @@ pub(super) const WOW64_EIP: usize = offset_of!(WOW64_CONTEXT, Eip);
 const TRAP_FLAG: u32 = 0x100;
 
 #[repr(align(16))]
-pub(super) struct Context64(CONTEXT); // must be 16-byte aligned
+pub(super) struct Context64(CONTEXT);
 
 impl Context64 {
     pub(super) fn of(thread: HANDLE) -> AppResult<Self> {
@@ -76,7 +76,7 @@ impl Context64 {
 pub(super) struct StopFrame {
     pub(super) pc: usize,
     pub(super) sp: usize,
-    pub(super) registers: Option<[usize; 2]>, // rcx, rdx
+    pub(super) registers: Option<[usize; 2]>,
 }
 
 pub(super) enum ThreadContext {
@@ -180,7 +180,7 @@ impl ThreadContext {
     pub(super) fn restore(&mut self, process: HANDLE, thread: HANDLE) -> AppResult<()> {
         let StopFrame { pc, sp, .. } = self.frame();
         let mut first = [0u8; 1];
-        let at_breakpoint = read(process, pc, &mut first) && first[0] == INT3; // else the breakpoint runs again
+        let at_breakpoint = read(process, pc, &mut first) && first[0] == INT3;
 
         self.redirect(pc + usize::from(at_breakpoint), sp);
         self.apply(thread)

@@ -13,7 +13,7 @@ use crate::unpack::x86::opcodes::PUSH_IMM32;
 const SECTION_PREFIX: &[u8] = b".vmp";
 const MIN_VM_SECTION: u32 = 0x1_0000;
 const MAX_RUNTIME_DATA: u32 = 0x1000;
-const PACKED_ENTROPY: f64 = 6.5; // payload entropy vs code
+const PACKED_ENTROPY: f64 = 6.5;
 const ENTROPY_STEP: usize = 4;
 const PUSH_IMM32_LEN: usize = 5;
 const VM_SECTIONS: usize = 3;
@@ -28,8 +28,8 @@ pub(super) struct Layout {
     pub(super) code: Vec<Range<usize>>,
     pub(super) block: Range<usize>,
     pub(super) sections: Vec<Range<usize>>,
-    pub(super) stubs: Option<Range<usize>>, // by position and size: unconfirmed
-    pub(super) undersized: Option<Range<usize>>, // same position, under the size bar
+    pub(super) stubs: Option<Range<usize>>,
+    pub(super) undersized: Option<Range<usize>>,
     pub(super) vmp_marks: bool,
     pub(super) runtime_data: bool,
 }
@@ -92,7 +92,7 @@ fn vm_section(bytes: &[u8], model: &PeModel) -> Option<(usize, Range<usize>)> {
             .is_some_and(|data| vm.contains(&data.rva().as_usize()))
     };
 
-    let companions = COMPANION_DIRECTORIES.into_iter().any(&holds); // vmp moves these beside the entry point
+    let companions = COMPANION_DIRECTORIES.into_iter().any(&holds);
 
     (shaped && holds(IMPORT_DIRECTORY) && (companions || packed(bytes, &vm))).then_some((index, vm))
 }
@@ -109,7 +109,7 @@ fn stub_candidate(model: &PeModel, entry: usize) -> Option<&SectionModel> {
     (1..entry)
         .rev()
         .map(|index| &sections[index])
-        .find(|section| section.is_executable()) // vmp data between entry and stubs
+        .find(|section| section.is_executable())
 }
 
 fn payload_start(
@@ -141,7 +141,7 @@ fn payload_start(
 fn runtime_data(model: &PeModel, entry: usize) -> bool {
     entry.checked_sub(1).is_some_and(|before| {
         let data = &model.sections[before];
-        !data.is_executable() && data.span() <= MAX_RUNTIME_DATA // vm state page before the vm
+        !data.is_executable() && data.span() <= MAX_RUNTIME_DATA
     })
 }
 
@@ -149,7 +149,6 @@ fn named(model: &PeModel, entry: usize) -> bool {
     packer_named(model.sections[entry].name())
 }
 
-// die's collision rule: one name plus 0, 1, 2
 fn numbered(model: &PeModel, entry: usize) -> bool {
     let names: Option<Vec<&[u8]>> = (0..VM_SECTIONS)
         .map(|offset| {
@@ -174,7 +173,6 @@ fn numbered(model: &PeModel, entry: usize) -> bool {
     })
 }
 
-// vm code, vm state, then the loader with the entry
 fn vm_sections(model: &PeModel, entry: usize) -> bool {
     let sections = &model.sections;
     let (Some(code), Some(state), Some(loader)) = (

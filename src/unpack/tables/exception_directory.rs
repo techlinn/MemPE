@@ -9,7 +9,7 @@ use crate::pe::{
     UNWIND_INFO_OFFSET, first_section_rva,
 };
 
-const MIN_SORTED_FUNCTIONS: usize = 16; // fewer could be any run of small numbers
+const MIN_SORTED_FUNCTIONS: usize = 16;
 
 pub(crate) fn restore_exception_directory(
     restored: &mut [u8],
@@ -42,7 +42,7 @@ pub(crate) fn restore_exception_directory(
         (image_start..end)
             .step_by(SCAN_STEP)
             .filter(|at| entry(restored, *at, 0).as_ref() == Some(&first)),
-    ); // program entries first, packer's last
+    );
     let Some(original) = original else {
         return Restoration::Lost;
     };
@@ -66,7 +66,6 @@ pub(crate) fn restore_exception_directory(
     }
 }
 
-// protectors point the directory at their own reordered copy
 pub(crate) fn restore_kept_exception_table(restored: &mut [u8], model: &PeModel) -> Restoration {
     if model.directory(restored, EXCEPTION_DIRECTORY).is_none() {
         return Restoration::Absent;
@@ -203,23 +202,24 @@ fn sorted_table(bytes: &[u8], model: &PeModel) -> Option<(usize, usize)> {
     Some((start, longest))
 }
 
-pub(super) struct RuntimeFunction {
-    pub(super) begin: usize,
-    pub(super) unwind_info: usize,
+pub(crate) struct RuntimeFunction {
+    pub(crate) begin: usize,
+    pub(crate) unwind_info: usize,
 }
 
-pub(super) fn runtime_functions(bytes: &[u8], model: &PeModel) -> Vec<RuntimeFunction> {
+pub(crate) fn runtime_functions(bytes: &[u8], model: &PeModel) -> Vec<RuntimeFunction> {
     if model.kind != PeKind::Pe32Plus {
-        return Vec::new(); // the 12 byte entry is the x64 one
+        return Vec::new();
     }
     let Some(directory) = model.directory(bytes, EXCEPTION_DIRECTORY) else {
         return Vec::new();
     };
 
     let start = directory.rva().as_usize();
-    let table = bytes
-        .get(start..start.saturating_add(directory.size() as usize))
-        .unwrap_or_default();
+    let end = start
+        .saturating_add(directory.size() as usize)
+        .min(bytes.len());
+    let table = bytes.get(start..end).unwrap_or_default();
     table
         .as_chunks::<RUNTIME_FUNCTION_SIZE>()
         .0
@@ -246,7 +246,7 @@ pub(crate) fn keep_unwind_within(
             .iter()
             .filter(|function| {
                 let begin = read_u32(function.as_slice(), 0).map_or(0, |begin| begin as usize);
-                code.iter().any(|range| range.contains(&begin)) // vm handlers listed by packers
+                code.iter().any(|range| range.contains(&begin))
             })
             .flatten()
             .copied()

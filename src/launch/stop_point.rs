@@ -12,7 +12,7 @@ use crate::pe::{PeKind, TLS_CALLBACKS_FIELD};
 use crate::unpack::x86::branches::decode_one;
 use crate::unpack::x86::opcodes::MAX_INSTRUCTION;
 
-const MAX_TLS_REASON: usize = 3; // attach and detach reasons
+const MAX_TLS_REASON: usize = 3;
 const PROCESS_ATTACH: usize = 1;
 const TLS_ARGUMENTS: usize = 3;
 const MAX_TLS_CALLBACKS: usize = 64;
@@ -28,7 +28,7 @@ pub(crate) enum Reached {
 pub(crate) struct Stop {
     pub(crate) rva: u32,
     pub(crate) reached: Reached,
-    pub(crate) callback_shaped: bool, // (module, reason) on entry: a hidden tls callback
+    pub(crate) callback_shaped: bool,
 }
 
 pub(super) struct Image {
@@ -63,14 +63,14 @@ pub(super) fn classify(process: HANDLE, image: &Image, frame: &StopFrame) -> Opt
     if let Some(reason) = reason {
         let listed = tls_callbacks(process, image).contains(&frame.pc);
         let callback = match image.library {
-            true => listed, // dllmain has the same shape
+            true => listed,
             false => listed || in_ntdll(process, caller),
         };
 
         if callback {
             let popped = match image.kind {
                 PeKind::Pe32Plus => 1,
-                PeKind::Pe32 => 1 + TLS_ARGUMENTS, // stdcall pops its args
+                PeKind::Pe32 => 1 + TLS_ARGUMENTS,
             };
             return Some(Hit::Returns {
                 caller,
@@ -78,20 +78,20 @@ pub(super) fn classify(process: HANDLE, image: &Image, frame: &StopFrame) -> Opt
             });
         }
         if image.library && reason != PROCESS_ATTACH {
-            return Some(Hit::Late { caller }); // the attach call came first and was missed
+            return Some(Hit::Late { caller });
         }
         if image.library {
             return Some(Hit::Program(Stop {
                 rva: rva(image, frame.pc)?,
                 reached: how_reached(process, image, frame),
-                callback_shaped: false, // dllmain has that shape
+                callback_shaped: false,
             }));
         }
     }
 
     if image.trap.covers(caller) && image.trap.could_have_run(caller) {
         return Some(Hit::Late { caller });
-    } // else the vm pushed a return address into code it ran itself
+    }
 
     let first = decode_remote(process, image, frame.pc);
     if let Some(first) = first.filter(|first| first.flow_control() == FlowControl::Return) {
@@ -105,7 +105,7 @@ pub(super) fn classify(process: HANDLE, image: &Image, frame: &StopFrame) -> Opt
         let target = first.near_branch_target() as usize;
         first.flow_control() == FlowControl::UnconditionalBranch
             && image.span.contains(&target)
-            && !image.trap.covers(target) // virtualized entry: one jmp into the vm
+            && !image.trap.covers(target)
     });
     let from_packer = image.span.contains(&caller) || jumps_to_packer;
     let reached = match from_packer {
@@ -149,14 +149,13 @@ pub(super) fn entered_by_windows(process: HANDLE, image: &Image, frame: &StopFra
     }
 }
 
-// outer none: the stack could not be read
 fn entry_reason(process: HANDLE, image: &Image, frame: &StopFrame) -> Option<Option<usize>> {
     let width = image.kind.pointer_width();
     let pointer = |address| read_pointer(process, address, image.kind);
 
     let (module, reason) = match frame.registers {
         Some([module, reason]) => (module, reason),
-        None => (pointer(frame.sp + width)?, pointer(frame.sp + 2 * width)?), // stdcall args above the return address
+        None => (pointer(frame.sp + width)?, pointer(frame.sp + 2 * width)?),
     };
     Some((module == image.span.start && reason <= MAX_TLS_REASON).then_some(reason))
 }

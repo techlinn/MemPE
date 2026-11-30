@@ -74,7 +74,7 @@ impl Policy for Handoff<'_> {
 
         match event.dwDebugEventCode {
             CREATE_PROCESS_DEBUG_EVENT => {
-                let info = unsafe { event.u.CreateProcessInfo }; // SAFETY: the event code picked this union member
+                let info = unsafe { event.u.CreateProcessInfo };
                 close(info.hFile);
 
                 self.teb = info.lpThreadLocalBase as usize;
@@ -86,7 +86,7 @@ impl Policy for Handoff<'_> {
                 }
             }
             LOAD_DLL_DEBUG_EVENT => {
-                let info = unsafe { event.u.LoadDll }; // SAFETY: the event code picked this union member
+                let info = unsafe { event.u.LoadDll };
                 let base = info.lpBaseOfDll as usize;
                 let wanted = self
                     .library
@@ -98,7 +98,7 @@ impl Policy for Handoff<'_> {
                 }
             }
             EXIT_PROCESS_DEBUG_EVENT => {
-                let code = unsafe { event.u.ExitProcess }.dwExitCode; // SAFETY: the event code picked this union member
+                let code = unsafe { event.u.ExitProcess }.dwExitCode;
                 return Err(super::exited(code, "while windows was loading it"));
             }
             EXCEPTION_DEBUG_EVENT => return self.exception(event),
@@ -129,7 +129,7 @@ impl Handoff<'_> {
     }
 
     fn exception(&mut self, event: &DEBUG_EVENT) -> AppResult<Next> {
-        let info = unsafe { event.u.Exception }; // SAFETY: the event code picked this union member
+        let info = unsafe { event.u.Exception };
         let code = info.ExceptionRecord.ExceptionCode;
         let address = info.ExceptionRecord.ExceptionAddress as usize;
         let breakpoint = code == EXCEPTION_BREAKPOINT || code == STATUS_WX86_BREAKPOINT;
@@ -148,7 +148,7 @@ impl Handoff<'_> {
 
         let loader = match self.kind {
             PeKind::Pe32Plus => code == EXCEPTION_BREAKPOINT,
-            PeKind::Pe32 => code == STATUS_WX86_BREAKPOINT, // 32-bit: the native loader stops first
+            PeKind::Pe32 => code == STATUS_WX86_BREAKPOINT,
         };
         if loader && self.handler.is_none() {
             self.borrow(event.dwThreadId)?;
@@ -169,7 +169,7 @@ impl Handoff<'_> {
         let thread = self.threads.known(thread_id)?;
         let saved = ThreadContext::with_float_state(thread, self.kind)?;
         let frame = saved.frame();
-        thread_context::redirect(thread, self.kind, handler.stub, frame.sp)?; // heap exists, no packer code ran yet
+        thread_context::redirect(thread, self.kind, handler.stub, frame.sp)?;
 
         self.handler = Some(handler);
         self.borrowed = Some(Borrowed {

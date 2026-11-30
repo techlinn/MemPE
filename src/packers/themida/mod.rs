@@ -17,23 +17,24 @@ use crate::pe::{
     PeModel, RUNTIME_FUNCTION_SIZE, SectionModel, UNWIND_INFO_OFFSET,
 };
 use crate::unpack::tables::{
-    linked_export_directory, pogo_parts, pogo_sections, pogo_tls_directory, recover_directories,
-    restore_exception_directory, restore_linked_exports, restore_relocation_directory, restore_tls,
+    linked_export_directory, pogo_parts, pogo_sections, pogo_tls_directory,
+    restore_exception_directory, restore_linked_exports, restore_program_tables,
+    restore_relocation_directory,
 };
 use crate::unpack::x86::branches::{Branch, JUMP_REL32, direct_branches, rel32_target};
 use crate::unpack::x86::opcodes::INT3;
 use crate::unpack::x86::{StubRunner, WrapperLeadsTo};
 use crate::unpack::{Origin, PackerId, PackerReport, Part, Unpacked};
 
-const WINLICENSE_SECTION: &[u8] = b".winlice"; // default name is all that marks winlicense
-const SECTION_NAMES: [&[u8]; 3] = [b".themida", WINLICENSE_SECTION, b".boot"]; // defaults a project can rename
+const WINLICENSE_SECTION: &[u8] = b".winlice";
+const SECTION_NAMES: [&[u8]; 3] = [b".themida", WINLICENSE_SECTION, b".boot"];
 const MIN_ENGINE_SECTION: u32 = 0x8_0000;
 const FUNCTION_ALIGNMENT: usize = 16;
 const FUNCTION_BEGIN: usize = 0;
-const UNWIND_FLAGS_SHIFT: u8 = 3; // version in the low three bits
+const UNWIND_FLAGS_SHIFT: u8 = 3;
 const UNWIND_CHAIN_INFO: u8 = 0x4;
 
-pub(super) struct Functions(Vec<Range<usize>>); // x64 exception directory, by start
+pub(super) struct Functions(Vec<Range<usize>>);
 
 impl Functions {
     pub(super) fn read(image: &[u8], model: &PeModel) -> Self {
@@ -64,7 +65,7 @@ impl Functions {
         let mut extents: Vec<Range<usize>> = Vec::with_capacity(entries.len());
         for (extent, chained) in entries {
             match extents.last_mut() {
-                Some(last) if chained && last.end == extent.start => last.end = extent.end, // a fragment of the function before it
+                Some(last) if chained && last.end == extent.start => last.end = extent.end,
                 _ => extents.push(extent),
             }
         }
@@ -96,7 +97,7 @@ pub(super) fn jumps_into(bytes: &[u8], at: usize, range: &Range<usize>) -> bool 
 
 struct Layout {
     original_end: usize,
-    linked_exports: Option<Range<usize>>, // the linker's export directory, left behind by its copy
+    linked_exports: Option<Range<usize>>,
     engine: Range<usize>,
     variables: Range<usize>,
     boot: usize,
@@ -149,7 +150,7 @@ impl<'a> Packed<'a> {
         let runner = self.runner();
         let loader = runner.base + self.layout.boot as u64;
         let engine = self.va(&self.layout.engine);
-        runner.destination(loader, &engine) == Some(WrapperLeadsTo::VirtualMachine) // themida's loader runs in its vm
+        runner.destination(loader, &engine) == Some(WrapperLeadsTo::VirtualMachine)
     }
 
     fn tail(&self) -> Range<usize> {
@@ -170,7 +171,7 @@ impl<'a> Packed<'a> {
 }
 
 fn original_code(image: &PeImage<'_>) -> Option<Vec<Range<usize>>> {
-    let layout = layout(image.bytes(), image.model()).filter(|layout| layout.named)?; // the shape alone fits other packers
+    let layout = layout(image.bytes(), image.model()).filter(|layout| layout.named)?;
     Some(sections_before(
         image.bytes(),
         image.model(),
@@ -184,7 +185,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     let packed = Packed::new(image, origin)?;
     let layout = &packed.layout;
     if !(layout.named || packed.boots_through_vm()) {
-        return None; // layout alone fits other packers
+        return None;
     }
 
     let name = match section_named(model, WINLICENSE_SECTION) {
@@ -210,21 +211,13 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     };
 
     let parts = pogo_parts(&restored, model, layout.original_end);
-    let tls = restore_tls(
-        &mut restored,
-        model,
-        origin.base,
-        layout.original_end,
-        parts.as_deref().and_then(pogo_tls_directory),
-    );
-    report.record(Part::Tls, tls);
-
-    recover_directories(
+    restore_program_tables(
         &mut restored,
         model,
         origin.base,
         layout.original_end,
         &origin.writable_sections(model),
+        parts.as_deref().and_then(pogo_tls_directory),
         &mut report,
     );
 
@@ -269,7 +262,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     sdk_macros::clean(&mut restored, &packed, &unmutated, &mut report);
 
     let unpacked = Unpacked::restored(restored, report, Some(iat));
-    Some(unpacked.unwrap_or_else(|refusal| Unpacked::refused(name, None, refusal))) // a miss here must not hand the file to another packer
+    Some(unpacked.unwrap_or_else(|refusal| Unpacked::refused(name, None, refusal)))
 }
 
 fn layout(bytes: &[u8], model: &PeModel) -> Option<Layout> {

@@ -24,7 +24,7 @@ pub(crate) const fn hex(pattern: &'static str) -> &'static str {
     }
 
     assert!(tokens > 0, "empty pattern");
-    pattern // in a const, a typo fails the build
+    pattern
 }
 
 pub(crate) fn find_pattern(haystack: &[u8], pattern: &str) -> Option<usize> {

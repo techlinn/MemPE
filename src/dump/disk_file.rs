@@ -154,7 +154,6 @@ fn read_overlay(path: &Path) -> AppResult<Option<Vec<u8>>> {
     Ok((!overlay.is_empty()).then_some(overlay))
 }
 
-// zero padding to the file alignment is no overlay
 fn has_overlay(path: &Path) -> AppResult<bool> {
     let Some((file, start)) = open_overlay(path)? else {
         return Ok(false);
@@ -213,7 +212,6 @@ pub(super) fn read_disk_headers(path: &Path) -> AppResult<Vec<u8>> {
     Ok(bytes)
 }
 
-// a short file just yields fewer bytes
 fn read_up_to(file: &mut File, bytes: &mut Vec<u8>, end: usize, path: &Path) -> AppResult<()> {
     let length = file.metadata().map_err(unreadable(path))?.len();
     let end = end.min(usize::try_from(length).unwrap_or(usize::MAX));
@@ -262,7 +260,7 @@ fn declared_headers_end(bytes: &[u8]) -> Option<usize> {
         .checked_add(optional_size)?
         .checked_add(sections.checked_mul(SECTION_HEADER_SIZE)?)?;
     let table_end = match alignment.is_power_of_two() {
-        true => section_table_end.checked_next_multiple_of(alignment)?, // the rebuild copies whole file-aligned headers
+        true => section_table_end.checked_next_multiple_of(alignment)?,
         false => section_table_end,
     };
     Some(declared.max(table_end))

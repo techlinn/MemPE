@@ -32,7 +32,7 @@ pub(crate) struct ExportStats {
 #[derive(Default)]
 pub(crate) struct ExportIndex {
     addresses: HashMap<usize, Exported>,
-    by_name: HashMap<(String, String), usize>, // lowercase module, export name
+    by_name: HashMap<(String, String), usize>,
     image_ranges: Vec<Range<usize>>,
     variables: HashSet<usize>,
     stats: ExportStats,
@@ -40,9 +40,9 @@ pub(crate) struct ExportIndex {
 
 #[derive(Default)]
 struct Exported {
-    symbols: Vec<ExportSymbol>, // by module name, ordinal, then name-table order
+    symbols: Vec<ExportSymbol>,
     importers: HashMap<String, usize>,
-    resolution: Option<Resolution>, // worked out once the index settles
+    resolution: Option<Resolution>,
 }
 
 #[derive(Clone, Copy)]
@@ -130,7 +130,7 @@ impl ExportDefinitions {
 
             self.hosts
                 .entry((*kind, name.clone()))
-                .and_modify(|known| *known = None) // a second module exports it
+                .and_modify(|known| *known = None)
                 .or_insert(*address);
         }
     }
@@ -165,7 +165,6 @@ impl Exported {
             .unwrap_or(0)
     }
 
-    // strict majority of the importing modules, else table order
     fn resolve(&self) -> Option<Resolution> {
         let best = self.symbols.iter().map(naming_class).max()?;
         let top: Vec<&ExportSymbol> = self
@@ -174,7 +173,7 @@ impl Exported {
             .filter(|symbol| naming_class(symbol) == best)
             .collect();
 
-        let module = &top.first()?.module; // name order, never load order
+        let module = &top.first()?.module;
         let own: Vec<&ExportSymbol> = top
             .iter()
             .copied()
@@ -316,7 +315,6 @@ impl ExportIndex {
                 continue;
             };
 
-            // a slot that still holds the export it names
             let intact = exported
                 .symbols
                 .iter()
@@ -368,7 +366,6 @@ impl ExportIndex {
         })
     }
 
-    // the preferred name first, the others in table order
     pub(crate) fn names_in(&self, address: usize, module: &str) -> impl Iterator<Item = &str> {
         let named: Vec<&ExportSymbol> = self
             .symbols_at(address)
@@ -549,7 +546,7 @@ struct ExportHeader {
 
 impl ExportHeader {
     fn forwards(&self, function_rva: u32) -> bool {
-        (self.directory_rva..self.directory_end).contains(&function_rva) // a name, not code
+        (self.directory_rva..self.directory_end).contains(&function_rva)
     }
 }
 
@@ -607,7 +604,7 @@ fn parse_exports(
 ) -> Option<ParsedExports> {
     let bytes = image.bytes();
     let kind = image.model().kind;
-    export_address(base, kind, 0)?; // pe32 mapped above 4 GiB
+    export_address(base, kind, 0)?;
 
     let header = export_header(image)?;
     let module = module_name(bytes, &header, loaded_name)?;
@@ -624,7 +621,7 @@ fn parse_exports(
 
     for index in 0..header.function_count {
         let Some(function_rva) = table_entry(bytes, header.functions_rva, index) else {
-            break; // the table leaves the image
+            break;
         };
 
         if function_rva == 0 {
@@ -659,7 +656,6 @@ fn parse_exports(
 
 fn export_address(base: usize, kind: PeKind, function_rva: u32) -> Option<usize> {
     match kind {
-        // 32-bit wraparound
         PeKind::Pe32 => Some(u32::try_from(base).ok()?.wrapping_add(function_rva) as usize),
         PeKind::Pe32Plus => base.checked_add(function_rva as usize),
     }
@@ -764,7 +760,7 @@ fn export_names(bytes: &[u8], header: &ExportHeader) -> Option<HashMap<usize, Ve
     let mut names = HashMap::<usize, Vec<String>>::new();
     for index in 0..header.name_count {
         let Some((name_rva, slot)) = name_entry(bytes, header, index) else {
-            break; // a cut name table keeps the names before the cut
+            break;
         };
 
         if slot >= header.function_count {
@@ -793,12 +789,12 @@ fn imported_names(image: &PeImage<'_>) -> Vec<(usize, String)> {
     let mut found = Vec::new();
     let bytes = image.bytes();
     let kind = image.model().kind;
-    let mut budget = bytes.len() / kind.pointer_width(); // no image holds more thunks than this
+    let mut budget = bytes.len() / kind.pointer_width();
 
     for descriptor in image.import_descriptors() {
         let (lookup, thunks) = (descriptor.lookup, descriptor.iat);
         if lookup == 0 {
-            continue; // names already overwritten by addresses
+            continue;
         }
 
         for index in 0usize.. {
@@ -979,7 +975,7 @@ fn normalize_module(name: &str) -> String {
 }
 
 fn read_ascii(bytes: &[u8], offset: usize) -> Option<String> {
-    (offset != 0).then_some(())?; // a zero rva names nothing
+    (offset != 0).then_some(())?;
     bytes::read_ascii(bytes, offset, MAX_NAME_LENGTH).map(str::to_owned)
 }
 

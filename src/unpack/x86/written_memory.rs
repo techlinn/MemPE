@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 const PAGE: u64 = 4096;
-const MAX_PAGES: usize = 16_384; // 64 MiB: a runaway loop
+const MAX_PAGES: usize = 16_384;
 
 struct Page {
     bytes: [u8; PAGE as usize],
-    written: [u64; PAGE as usize / 64], // one bit per byte
+    written: [u64; PAGE as usize / 64],
 }
 
 #[derive(Default)]

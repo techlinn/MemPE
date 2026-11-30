@@ -41,11 +41,10 @@ const UNCONFIRMED: &str = "loader_unconfirmed";
 
 fn original_code(image: &PeImage<'_>) -> Option<Vec<Range<usize>>> {
     Layout::of(image)
-        .filter(|layout| layout.vmp_marks) // the shape alone fits other packers
+        .filter(|layout| layout.vmp_marks)
         .map(|layout| layout.code)
 }
 
-// vmp leaves junk in the import slots on disk
 fn loader_bound(image: &PeImage<'_>, origin: &Origin<'_>, layout: &Layout) -> bool {
     let kind = image.model().kind;
 
@@ -105,7 +104,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         linked,
     );
 
-    let stubs_confirmed = !found.resolved.is_empty(); // a branch into them reached an export
+    let stubs_confirmed = !found.resolved.is_empty();
     let mutated = !cleaned.functions.is_empty();
     let bound =
         !stubs_confirmed && !mutated && layout.vmp_marks && loader_bound(image, origin, &layout);
@@ -113,7 +112,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     if !confirmed {
         return layout.vmp_marks.then(|| {
             let mut detected = Unpacked::detected_only(NAME, None, UNCONFIRMED);
-            detected.findings.packer_ranges = vec![layout.block.clone()]; // its section names say whose they are
+            detected.findings.packer_ranges = vec![layout.block.clone()];
             detected
         });
     }
@@ -183,7 +182,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         .iter()
         .any(|section| section.range().start >= layout.block.end);
     if moved_behind {
-        report.lost(Part::SectionTable); // vmp re-adds .rsrc and .reloc behind its own sections
+        report.lost(Part::SectionTable);
     }
     if found.unresolved.enters_packer_code() {
         report.lost_with(Part::VirtualizedCode, "still_entered");
@@ -451,7 +450,7 @@ fn refers(insn: &Instruction, inside: &dyn Fn(u64) -> bool) -> bool {
     let operands = || (0..insn.op_count()).map(|operand| (operand, insn.op_kind(operand)));
 
     let memory =
-        operands().any(|(_, kind)| kind == OpKind::Memory) && inside(insn.memory_displacement64()); // rip-relative: already the address
+        operands().any(|(_, kind)| kind == OpKind::Memory) && inside(insn.memory_displacement64());
     let immediate = operands().any(|(operand, kind)| {
         let wide = matches!(
             kind,
@@ -459,7 +458,7 @@ fn refers(insn: &Instruction, inside: &dyn Fn(u64) -> bool) -> bool {
         );
         wide && inside(insn.immediate(operand))
     });
-    let short = is_near_immediate(insn) && insn.len() < REL32_LEN; // branches_into counts the rel32 ones
+    let short = is_near_immediate(insn) && insn.len() < REL32_LEN;
     let branch = short && inside(insn.near_branch_target());
 
     memory || immediate || branch
@@ -520,6 +519,6 @@ impl Packer for Vmprotect {
     }
 
     fn checks_debugger_directly(&self, image: &PeImage<'_>) -> bool {
-        recognised(image) // direct syscalls
+        recognised(image)
     }
 }

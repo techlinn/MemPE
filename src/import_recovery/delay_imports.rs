@@ -110,7 +110,6 @@ fn delay_table_range(
     base: usize,
     budget: &mut usize,
 ) -> Option<(usize, usize)> {
-    // without the flag the fields are vc6/delphi addresses, relocated with the image
     let rva_based =
         read_u32(descriptor, DELAY_ATTRIBUTES_OFFSET)? & DELAY_ATTRIBUTES_RVA_BASED != 0;
     let field = |offset: usize| {

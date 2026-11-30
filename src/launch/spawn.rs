@@ -25,7 +25,7 @@ use crate::process::{OwnedHandle, os_build, system_folder, threads};
 use crate::windows_error;
 use crate::{AppError, AppResult};
 
-const MITIGATION_DEP_ENABLE: u64 = 0x01; // x86 without dep runs non-exec pages
+const MITIGATION_DEP_ENABLE: u64 = 0x01;
 const CET_SHADOW_STACKS_ALWAYS_OFF: u64 = 2 << 28; // cet refuses a resume into a code copy
 const FIRST_BUILD_WITH_POLICY2: u16 = 19041;
 const NO_DEBUG_HEAP_VARIABLE: &str = "_NO_DEBUG_HEAP";
@@ -71,7 +71,7 @@ impl ChildProcess {
                     return Err(not_frozen());
                 }
 
-                frozen.insert(id); // or it exited meanwhile
+                frozen.insert(id);
             }
         }
 
@@ -86,7 +86,7 @@ fn not_frozen() -> AppError {
 }
 
 pub(super) fn start(path: &Path, library: Option<PeKind>) -> AppResult<ChildProcess> {
-    unsafe { std::env::set_var(NO_DEBUG_HEAP_VARIABLE, "1") }; // mempe has started no other thread yet
+    unsafe { std::env::set_var(NO_DEBUG_HEAP_VARIABLE, "1") };
 
     let job = job()?;
     let info = match library {
@@ -135,7 +135,7 @@ fn create_process(
     let argument = library.map(|library| {
         let mut argument = vec![u16::from(b' ')];
         argument.extend(quoted(library));
-        argument.extend(FIRST_EXPORT.encode_utf16()); // rundll32 needs an export, never reached
+        argument.extend(FIRST_EXPORT.encode_utf16());
         argument
     });
     let mut command = wide(quoted(path).into_iter().chain(argument.unwrap_or_default()));
@@ -178,7 +178,7 @@ fn create_process(
             None,
             None,
             false,
-            DEBUG_ONLY_THIS_PROCESS | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, // every debug event is the child's
+            DEBUG_ONLY_THIS_PROCESS | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
             None,
             folder,
             &startup.StartupInfo,
@@ -238,7 +238,6 @@ impl ProcThreadAttributes {
         Ok(Self(buffer))
     }
 
-    // value must outlive CreateProcessW
     fn set(
         &mut self,
         attribute: u32,
