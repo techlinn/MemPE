@@ -89,6 +89,7 @@ From there it snapshots the process, finds every module plus any PE hiding in no
 | PECompact | Supported | 2.3, 2.67 and 3.11, plus five other 2.x builds from 2005 and 2006 |
 | FSG | Supported | 1.0, 1.1, 1.2, 1.3, 1.31, 1.33, 2.0 and modified stubs |
 | MEW | Supported | 5, 10, 11 SE 1.2 and modified stubs |
+| Petite | Supported | 2.4 |
 | Themida / WinLicense | Supported | 3.1.8 and 3.2.4, x86 and x64 |
 | VMProtect | Supported | 3.9.4, 3.9.6 and 3.10.4, x86 and x64 |
 | Code Virtualizer | Supported | 3.1.4 and 4.0.1, x86 and x64 |

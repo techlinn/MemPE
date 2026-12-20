@@ -7,6 +7,7 @@ pub(crate) mod jcalg1;
 pub(crate) mod lzma;
 pub(crate) mod lzmat;
 pub(crate) mod lzx;
+pub(crate) mod petite;
 
 use crate::pe::MAX_IMAGE_SIZE;
 use crate::pe::bytes::read_u32;

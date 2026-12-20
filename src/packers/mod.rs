@@ -6,6 +6,7 @@ mod mew;
 mod mpress;
 mod oreans;
 mod pecompact;
+mod petite;
 mod themida;
 mod upx;
 mod vmprotect;
@@ -53,13 +54,14 @@ pub(crate) trait Packer: Sync {
     }
 }
 
-const PACKERS: [&dyn Packer; 9] = [
+const PACKERS: [&dyn Packer; 10] = [
     &upx::Upx,
     &aspack::Aspack,
     &mpress::Mpress,
     &pecompact::Pecompact,
     &fsg::Fsg,
     &mew::Mew,
+    &petite::Petite,
     &themida::Themida,
     &vmprotect::Vmprotect,
     &code_virtualizer::CodeVirtualizer,
