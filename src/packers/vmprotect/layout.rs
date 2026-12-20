@@ -7,15 +7,12 @@ use crate::pe::{
     DELAY_IMPORT_DIRECTORY, EXCEPTION_DIRECTORY, IMPORT_DIRECTORY, LOAD_CONFIG_DIRECTORY, PeImage,
     PeModel, Rva, SectionModel, TLS_DIRECTORY,
 };
-use crate::unpack::x86::branches::{CALL_REL32, rel32_target};
-use crate::unpack::x86::opcodes::PUSH_IMM32;
 
 const SECTION_PREFIX: &[u8] = b".vmp";
 const MIN_VM_SECTION: u32 = 0x1_0000;
 const MAX_RUNTIME_DATA: u32 = 0x1000;
 const PACKED_ENTROPY: f64 = 6.5;
 const ENTROPY_STEP: usize = 4;
-const PUSH_IMM32_LEN: usize = 5;
 const VM_SECTIONS: usize = 3;
 const COMPANION_DIRECTORIES: [usize; 4] = [
     EXCEPTION_DIRECTORY,
@@ -62,10 +59,7 @@ impl Layout {
                 .collect(),
             stubs,
             undersized,
-            vmp_marks: named(model, entry)
-                || numbered(model, entry)
-                || vm_sections(model, entry)
-                || entry_calls_vm(bytes, model, &block),
+            vmp_marks: named(model, entry) || numbered(model, entry) || vm_sections(model, entry),
             runtime_data: runtime_data(model, entry),
             block,
         })
@@ -186,7 +180,6 @@ fn vm_sections(model: &PeModel, entry: usize) -> bool {
 
     code.is_executable()
         && !writable(code)
-        && code.raw_size == 0
         && code.span() >= MIN_VM_SECTION
         && !state.is_executable()
         && writable(state)
@@ -196,16 +189,4 @@ fn vm_sections(model: &PeModel, entry: usize) -> bool {
 
 fn packer_named(name: &[u8; 8]) -> bool {
     name.starts_with(SECTION_PREFIX) && !OWN_SECTIONS.contains(&name)
-}
-
-fn entry_calls_vm(bytes: &[u8], model: &PeModel, block: &Range<usize>) -> bool {
-    let Ok(entry) = read_u32(bytes, model.entry_point_offset) else {
-        return false;
-    };
-    let push = entry as usize;
-    let call = push + PUSH_IMM32_LEN;
-
-    bytes.get(push) == Some(&PUSH_IMM32)
-        && bytes.get(call) == Some(&CALL_REL32)
-        && rel32_target(bytes, call).is_some_and(|target| block.contains(&target))
 }

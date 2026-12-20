@@ -22,45 +22,12 @@ pub(super) fn push_region_embedded(regions: &[RawRegion], report: &mut BuiltDump
 pub(super) fn push_raw_regions(regions: Vec<RawRegion>, report: &mut BuiltDump<'_>) {
     for region in regions {
         let stem = format!("region.{:016X}.{:X}", region.base, region.bytes.len());
-        let notes = region_notes(&region);
-        let saved = report.save(OutputFile {
+        report.save(OutputFile {
             preferred_name: format!("{stem}.raw"),
             bytes: region.bytes,
             context: FileReport::raw(region.base, region.unreadable_pages),
         });
-        if !saved {
-            continue;
-        }
-
-        report.save(OutputFile {
-            preferred_name: format!("{stem}.txt"),
-            bytes: notes.into_bytes(),
-            context: FileReport::sidecar(region.base),
-        });
     }
-}
-
-pub(super) fn region_notes(region: &RawRegion) -> String {
-    let written = region.bytes.len();
-    format!(
-        "load address        0x{:016X}\n\
-         allocation base     0x{:016X}\n\
-         bytes written       0x{written:X} ({written} bytes)\n\
-         committed           0x{committed:X} ({committed} bytes)\n\
-         protections         0x{:08X}, the union across every committed page\n\
-         any page executable {}\n\
-         unreadable          {} pages, zero-filled\n\
-         \n\
-         These are raw bytes with no PE structure. mempe does not invent a header\n\
-         for them. Point a disassembler at the load address above. Protections are\n\
-         a union, so individual pages inside this range may be less permissive.\n",
-        region.base,
-        region.allocation_base,
-        region.protections,
-        if region.executable { "yes" } else { "no" },
-        region.unreadable_pages,
-        committed = region.committed,
-    )
 }
 
 pub(super) fn push_embedded(

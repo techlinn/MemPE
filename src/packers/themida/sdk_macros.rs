@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use iced_x86::{Instruction, Mnemonic, OpKind};
+use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind};
 
 use super::demutation::{UnmutatedRegions, entries, referenced_starts, region};
-use super::{Functions, Packed};
+use super::{Functions, Packed, SDK_MARKER_LEN, sdk_marker_at};
 use crate::packers::oreans::same_register_move;
 use crate::pe::bytes::{read_u16, write_u16};
 use crate::pe::{DYNAMIC_BASE, PeKind};
@@ -41,8 +41,6 @@ pub(super) fn clean(
     }
     if regions.untried > 0 {
         report.fact("vm_entries_untried", regions.untried);
-        report.fact("vm_entries_tried_max", MAX_VM_REGIONS);
-        report.fact("vm_entries_stuck_max", MAX_FAILED_REGIONS);
     }
 
     let calls = hidden_strings(restored, packed);
@@ -59,15 +57,21 @@ pub(super) fn clean(
     }
     if calls.untried > 0 {
         report.fact("engine_calls_untried", calls.untried);
-        report.fact("engine_calls_tried_max", MAX_STRING_STUBS);
-        report.fact("engine_calls_stuck_max", MAX_STUCK_STUBS);
     }
 
-    let anchors: BTreeSet<usize> = packed
-        .branches_into_tail(packed.image.bytes())
-        .into_iter()
-        .map(|branch| branch.site)
-        .collect();
+    let markers = clear_jumped_markers(restored, &packed.code, packed.kind().bits());
+    if markers > 0 {
+        report.fact("sdk_markers_nopped", markers);
+    }
+
+    let anchors = Anchors {
+        engine_branches: packed
+            .branches_into_tail(packed.image.bytes())
+            .into_iter()
+            .map(|branch| branch.site)
+            .collect(),
+        handbacks: unmutated.handbacks().chain(regions.handbacks).collect(),
+    };
     let filler = clear_filler(restored, &packed.code, packed.kind().bits(), &anchors);
     if filler.cleared > 0 {
         report.fact("filler_runs_nopped", filler.cleared);
@@ -81,6 +85,7 @@ struct Regions {
     entered: usize,
     bounded: usize,
     untried: usize,
+    handbacks: Vec<usize>,
 }
 
 fn bound_virtualized(
@@ -107,12 +112,13 @@ fn bound_virtualized(
         entered: sites.len(),
         bounded: 0,
         untried: sites.len().saturating_sub(MAX_VM_REGIONS),
+        handbacks: Vec::new(),
     };
 
     let extents: Vec<(usize, usize)> = sites
         .into_iter()
         .take(MAX_VM_REGIONS)
-        .map(|site| (site, region(restored, site, &starts, &functions).0))
+        .map(|site| (site, region(restored, site, &starts, &functions)))
         .collect();
 
     let mut failed = 0;
@@ -123,7 +129,7 @@ fn bound_virtualized(
         }
 
         let end = runner
-            .native_landings(base + site as u64, &[], &native, &returned)
+            .native_landings(base + site as u64, &native, &returned)
             .as_deref()
             .and_then(<[Landing]>::last)
             .filter(|landing| landing.balanced)
@@ -140,6 +146,7 @@ fn bound_virtualized(
         if let Some(junk) = restored.get_mut(site + REL32_LEN..end) {
             junk.fill(INT3);
             regions.bounded += 1;
+            regions.handbacks.push(end);
         }
     }
 
@@ -208,7 +215,7 @@ fn hidden_strings(restored: &[u8], packed: &Packed<'_>) -> EngineCalls {
 }
 
 fn string_bytes(data: &[u8]) -> Option<&[u8]> {
-    let wide = matches!(data, [first, 0, ..] if *first != 0);
+    let wide = matches!(data, [first, 0, second, 0, ..] if *first != 0 && *second != 0);
     let end = match wide {
         true => data
             .as_chunks::<2>()
@@ -325,6 +332,38 @@ fn string_load(string: &Hidden, kind: PeKind, site: usize, text: usize) -> Optio
     })
 }
 
+fn clear_jumped_markers(restored: &mut [u8], code: &[Range<usize>], bits: u32) -> usize {
+    let mut markers = Vec::new();
+    for range in code {
+        let Some(bytes) = restored.get(range.clone()) else {
+            continue;
+        };
+        let mut decoder = Decoder::with_ip(bits, bytes, range.start as u64, DecoderOptions::NONE);
+
+        while decoder.can_decode() {
+            let at = decoder.ip() as usize;
+            if !sdk_marker_at(restored, at) {
+                let _skipped = decoder.decode();
+                continue;
+            }
+
+            let end = (at + SDK_MARKER_LEN).min(range.end);
+            markers.push(at..end);
+            decoder.set_ip(end as u64);
+            if decoder.set_position(end - range.start).is_err() {
+                break;
+            }
+        }
+    }
+
+    for marker in &markers {
+        if let Some(bytes) = restored.get_mut(marker.clone()) {
+            bytes.fill(NOP);
+        }
+    }
+    markers.len()
+}
+
 fn self_move(insn: &Instruction) -> bool {
     insn.len() == FILLER_LEN
         && insn.mnemonic() == Mnemonic::Mov
@@ -342,11 +381,16 @@ struct Filler {
     left: usize,
 }
 
+struct Anchors {
+    engine_branches: BTreeSet<usize>,
+    handbacks: BTreeSet<usize>,
+}
+
 fn clear_filler(
     restored: &mut [u8],
     code: &[Range<usize>],
     bits: u32,
-    engine_branches: &BTreeSet<usize>,
+    anchors: &Anchors,
 ) -> Filler {
     let mut runs = Vec::new();
     let mut keep = |run: &Range<usize>| {
@@ -378,8 +422,10 @@ fn clear_filler(
         let follows = run
             .start
             .checked_sub(REL32_LEN)
-            .is_some_and(|site| engine_branches.contains(&site));
-        follows || engine_branches.contains(&run.end)
+            .is_some_and(|site| anchors.engine_branches.contains(&site));
+        follows
+            || anchors.engine_branches.contains(&run.end)
+            || anchors.handbacks.contains(&run.start)
     };
     let mut filler = Filler {
         cleared: 0,

@@ -59,6 +59,7 @@ impl Imports {
             rva: u32::try_from(range.start).ok()?,
             size: u32::try_from(range.len()).ok()?,
             names: name_hints(packed.image.bytes(), packed.kind(), program, range),
+            live_slots: Vec::new(),
         })
     }
 
@@ -377,6 +378,9 @@ fn name_lengths(named: &[(usize, usize)]) -> Vec<(usize, NameHint)> {
                 true => 1, // module name follows its last record
                 false => longest.saturating_sub(1),
             };
+            if longest == 0 {
+                continue;
+            }
             hints.push((*index, NameHint::Length(shortest..=longest)));
         }
     }

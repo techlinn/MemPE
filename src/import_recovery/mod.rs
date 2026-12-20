@@ -279,6 +279,7 @@ pub(crate) fn build_iat_plan(
     exports: &ExportIndex,
     iat: (u32, u32),
     names: &NameHints,
+    live_slots: &[u32],
     packer: &[Range<usize>],
 ) -> ImportPlan {
     let (mut plan, mut referenced) = start_plan(image, observed_base, packer, None);
@@ -302,6 +303,29 @@ pub(crate) fn build_iat_plan(
         &referenced,
         &mut plan,
     );
+    let width = kind.pointer_width();
+    let kept: Vec<u32> = live_slots
+        .iter()
+        .copied()
+        .filter(|slot| !plan.stores_to(*slot))
+        .collect();
+    for slot in kept {
+        let start = slot as usize;
+        let live = ImportScan {
+            start,
+            end: start.saturating_add(width),
+            source: ImportSource::Packer,
+        };
+        scan_import_range(
+            image.bytes(),
+            observed_base,
+            kind,
+            exports,
+            live,
+            &referenced,
+            &mut plan,
+        );
+    }
     scan_delay_imports(image, observed_base, exports, &referenced, &mut plan);
 
     let pointed_at = pointed_at_variable_slots(image, observed_base, exports, &plan);

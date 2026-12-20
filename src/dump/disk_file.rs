@@ -3,10 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::capture::CapturedImage;
-use crate::pe::bytes::{read_u16, read_u32};
-use crate::pe::{DOS_HEADER_SIZE, DOS_LFANEW_OFFSET, FILE_ALIGNMENT_OFFSET, FILE_HEADER_SIZE};
-use crate::pe::{OPTIONAL_SIZE_OFFSET, PE_SIGNATURE, Process, SECTION_COUNT_OFFSET};
-use crate::pe::{PeKind, SECTION_HEADER_SIZE, SIZE_OF_HEADERS_OFFSET};
+use crate::pe::{PeKind, Process};
 use crate::process::system_folder;
 use crate::rebuild::EntryPointRva;
 use crate::rebuild::{self, DiskImage, OverlayStart, RebuiltFile};
@@ -18,6 +15,8 @@ pub(super) const MAX_OVERLAY_BYTES: u64 = 1024 * 1024 * 1024;
 pub(super) const CRT_API_SET_PREFIX: &str = "api-ms-win-crt-";
 
 pub(super) const MAX_API_SET_BYTES: u64 = 1024 * 1024;
+
+const DISK_HEADER_READ: u64 = 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct OverlayOutcome {
@@ -54,23 +53,9 @@ pub(super) fn rebuild_with_disk_headers(
     entry_point: Option<EntryPointRva>,
     memory_error: AppError,
 ) -> AppResult<RebuiltFile> {
-    let Some(path) = &image.path else {
+    let Some(path) = packed_file(image) else {
         return Err(memory_error);
     };
-
-    if !image.image_backed {
-        return Err(AppError::new(format!(
-            "{memory_error}; refusing disk headers from {}: the memory at this base is no longer image-backed",
-            path.display()
-        )));
-    }
-
-    if image.path_mismatch {
-        return Err(AppError::new(format!(
-            "{memory_error}; refusing disk headers from {}: a different file is mapped at this base",
-            path.display()
-        )));
-    }
 
     let disk_headers = read_disk_headers(path).map_err(|disk_error| {
         AppError::new(format!(
@@ -194,76 +179,15 @@ fn unreadable(path: &Path) -> impl Fn(std::io::Error) -> AppError + '_ {
 }
 
 pub(super) fn read_disk_headers(path: &Path) -> AppResult<Vec<u8>> {
-    let mut file = File::open(path)
+    let file = File::open(path)
         .map_err(|error| AppError::new(format!("cannot open {}: {error}", path.display())))?;
+
     let mut bytes = Vec::new();
-
-    read_up_to(&mut file, &mut bytes, DOS_HEADER_SIZE, path)?;
-    let Some(fields_end) = fixed_fields_end(&bytes) else {
-        return Ok(bytes);
-    };
-
-    read_up_to(&mut file, &mut bytes, fields_end, path)?;
-    let Some(headers_end) = declared_headers_end(&bytes) else {
-        return Ok(bytes);
-    };
-
-    read_up_to(&mut file, &mut bytes, headers_end, path)?;
-    Ok(bytes)
-}
-
-fn read_up_to(file: &mut File, bytes: &mut Vec<u8>, end: usize, path: &Path) -> AppResult<()> {
-    let length = file.metadata().map_err(unreadable(path))?.len();
-    let end = end.min(usize::try_from(length).unwrap_or(usize::MAX));
-    let wanted = end.saturating_sub(bytes.len());
-
-    bytes.try_reserve_exact(wanted).map_err(|_| {
-        AppError::new(format!(
-            "not enough memory for the {end} header bytes of {}",
-            path.display()
-        ))
-    })?;
-    file.take(wanted as u64)
-        .read_to_end(bytes)
+    file.take(DISK_HEADER_READ)
+        .read_to_end(&mut bytes)
         .map_err(unreadable(path))?;
 
-    Ok(())
-}
-
-fn optional_header_offset(bytes: &[u8]) -> Option<usize> {
-    let nt_offset = usize::try_from(read_u32(bytes, DOS_LFANEW_OFFSET).ok()?).ok()?;
-    nt_offset
-        .checked_add(PE_SIGNATURE.len())?
-        .checked_add(FILE_HEADER_SIZE)
-}
-
-fn fixed_fields_end(bytes: &[u8]) -> Option<usize> {
-    optional_header_offset(bytes)?
-        .checked_add(SIZE_OF_HEADERS_OFFSET)?
-        .checked_add(size_of::<u32>())
-}
-
-fn declared_headers_end(bytes: &[u8]) -> Option<usize> {
-    let optional = optional_header_offset(bytes)?;
-    let nt_offset = optional.checked_sub(PE_SIGNATURE.len() + FILE_HEADER_SIZE)?;
-    let sections = usize::from(read_u16(bytes, nt_offset.checked_add(SECTION_COUNT_OFFSET)?).ok()?);
-    let optional_size =
-        usize::from(read_u16(bytes, nt_offset.checked_add(OPTIONAL_SIZE_OFFSET)?).ok()?);
-    let declared =
-        usize::try_from(read_u32(bytes, optional.checked_add(SIZE_OF_HEADERS_OFFSET)?).ok()?)
-            .ok()?;
-    let alignment =
-        usize::try_from(read_u32(bytes, optional.checked_add(FILE_ALIGNMENT_OFFSET)?).ok()?)
-            .ok()?;
-
-    let section_table_end = optional
-        .checked_add(optional_size)?
-        .checked_add(sections.checked_mul(SECTION_HEADER_SIZE)?)?;
-    let table_end = match alignment.is_power_of_two() {
-        true => section_table_end.checked_next_multiple_of(alignment)?,
-        false => section_table_end,
-    };
-    Some(declared.max(table_end))
+    Ok(bytes)
 }
 
 pub(super) fn captured(image: &CapturedImage) -> rebuild::Captured<'_> {

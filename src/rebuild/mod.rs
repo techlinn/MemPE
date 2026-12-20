@@ -338,12 +338,18 @@ fn plan_imports(
         Some(PackerImports::Listed(modules)) => {
             build_restored_plan(image, observed_base, exports, Some(modules), packer_ranges)
         }
-        Some(PackerImports::FilledIat { rva, size, names }) => build_iat_plan(
+        Some(PackerImports::FilledIat {
+            rva,
+            size,
+            names,
+            live_slots,
+        }) => build_iat_plan(
             image,
             observed_base,
             exports,
             (*rva, *size),
             names,
+            live_slots,
             packer_ranges,
         ),
         Some(PackerImports::Unknown) => {

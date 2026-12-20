@@ -8,6 +8,7 @@ use crate::unpack::x86::branches::is_near_immediate;
 
 const MAX_BLOCKS: usize = 20_000;
 const MAX_BLOCK_LEN: usize = 4_096;
+const MAX_BODY_INSNS: usize = 200_000;
 
 pub(super) enum End {
     Next(u64),
@@ -80,6 +81,7 @@ pub(super) fn recover_blocks(
 ) -> Option<Body> {
     let mut blocks = BTreeMap::new();
     let mut work = vec![entry];
+    let mut decoded = 0usize;
 
     while let Some(start) = work.pop() {
         if blocks.contains_key(&start) {
@@ -90,6 +92,11 @@ pub(super) fn recover_blocks(
         }
 
         let block = decode_block(image, base, bits, start, packer)?;
+        decoded += block.code.len();
+        if decoded > MAX_BODY_INSNS {
+            return None;
+        }
+
         match &block.end {
             End::Next(next) => work.push(*next),
             End::Conditional(branch) => {

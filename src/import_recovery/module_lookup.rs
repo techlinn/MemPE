@@ -111,9 +111,7 @@ fn exports_function(
         ImportedFunction::Ordinal(ordinal) => {
             exports.ordinal_in(value, module) == Some(u32::from(*ordinal))
         }
-        ImportedFunction::NameFromAddress
-        | ImportedFunction::NameFromAddressAmong(_)
-        | ImportedFunction::OrdinalFromAddress => true,
+        ImportedFunction::NameFromAddress | ImportedFunction::OrdinalFromAddress => true,
     }
 }
 
@@ -175,21 +173,6 @@ fn packed_entry(
             named_in(exports, value, module)
                 .map(|(symbol, aliased)| listed(symbol.name, 0, aliased))
                 .or_else(|| elsewhere(value))
-        }
-        ImportedFunction::NameFromAddressAmong(names) => {
-            let value = slot_value(image, slot)?;
-            let host_name = || exports.names_at(value).find(|name| names.contains(*name));
-            let listed_name = exports
-                .names_in(value, module)
-                .find(|name| names.contains(*name))
-                .or_else(host_name);
-            match listed_name {
-                Some(name) => Some(listed(Some(name.to_owned()), 0, false)),
-                None => exports
-                    .ordinal_in(value, module)
-                    .map(|ordinal| listed(None, ordinal, false))
-                    .or_else(|| elsewhere(value)),
-            }
         }
         ImportedFunction::OrdinalFromAddress => {
             let value = slot_value(image, slot)?;

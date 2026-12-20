@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use self::address_space::{AddressSpace, OpenedAddressSpace};
-pub(crate) use self::hidden_images::HiddenRejections;
 use self::hidden_images::{
     HiddenScan, ScannedAllocations, executable_non_image_allocations, find_hidden_images,
     headerless_live_code_bases, read_allocations, readable_non_image_allocations, unlock_regions,
@@ -108,33 +107,19 @@ pub(crate) struct Capture {
     pub(crate) main_image_missing: bool,
     pub(crate) main_base_conflict: Option<MainBaseConflict>,
     pub(crate) skipped: SkippedImages,
-    pub(crate) hidden_rejected: HiddenRejections,
 }
 
 pub(crate) struct RawRegion {
     pub(crate) base: usize,
-    pub(crate) allocation_base: usize,
     pub(crate) bytes: Vec<u8>,
     pub(crate) unreadable_pages: usize,
-    pub(crate) committed: usize,
-    pub(crate) protections: u32,
-    pub(crate) executable: bool,
 }
 
 pub(crate) fn capture(target: &TargetProcess, raw_regions: bool) -> AppResult<Capture> {
     let mut coverage = measure_image_pages(target);
-    let OpenedAddressSpace {
-        space,
-        mode,
-        setup_elapsed,
-        fallback_reason,
-    } = AddressSpace::acquire(target)?;
+    let mut capture = capture_from_space(AddressSpace::acquire(target)?, target, raw_regions)?;
 
-    let captured = capture_from_space(&space, target, raw_regions)?;
-    let mut images = captured.images;
-    annotate_images(space.handle(), &mut images);
-    drop(space);
-    for image in &mut images {
+    for image in &mut capture.images {
         if let Some(pages) = coverage.remove(&image.base) {
             image.resident_pages = pages.resident;
             image.private_pages = pages.private;
@@ -142,37 +127,7 @@ pub(crate) fn capture(target: &TargetProcess, raw_regions: bool) -> AppResult<Ca
         }
     }
 
-    Ok(Capture {
-        mode,
-        setup_elapsed,
-        fallback_reason,
-        images,
-        executable_non_image_allocations: captured.non_image_count,
-        headerless_live_code_bases: captured.headerless_live_code_bases,
-        carve_regions: captured.carve_regions,
-        raw_regions: captured.raw_regions,
-        unscanned_non_image_bytes: captured.unscanned_non_image_bytes,
-        locked_non_image_bytes: captured.locked_non_image_bytes,
-        raw_bytes_skipped: captured.raw_bytes_skipped,
-        main_image_missing: captured.main_image_missing,
-        main_base_conflict: main_base_conflict(target),
-        skipped: captured.skipped,
-        hidden_rejected: captured.hidden_rejected,
-    })
-}
-
-struct CapturedSpace {
-    images: Vec<CapturedImage>,
-    non_image_count: usize,
-    headerless_live_code_bases: Vec<usize>,
-    carve_regions: Vec<RawRegion>,
-    raw_regions: Vec<RawRegion>,
-    unscanned_non_image_bytes: usize,
-    locked_non_image_bytes: usize,
-    raw_bytes_skipped: usize,
-    main_image_missing: bool,
-    skipped: SkippedImages,
-    hidden_rejected: HiddenRejections,
+    Ok(capture)
 }
 
 fn read_all_images(
@@ -240,10 +195,17 @@ fn read_all_images(
 }
 
 fn capture_from_space(
-    space: &AddressSpace,
+    opened: OpenedAddressSpace,
     target: &TargetProcess,
     want_raw_regions: bool,
-) -> AppResult<CapturedSpace> {
+) -> AppResult<Capture> {
+    let OpenedAddressSpace {
+        space,
+        mode,
+        setup_elapsed,
+        fallback_reason,
+    } = opened;
+    let space = &space;
     let regions = space.regions()?;
     let non_image_allocations = executable_non_image_allocations(&regions);
     let non_image_count = non_image_allocations.len();
@@ -255,13 +217,12 @@ fn capture_from_space(
     let HiddenScan {
         found: hidden,
         unscanned: unscanned_hidden,
-        rejected: hidden_rejected,
     } = find_hidden_images(space, &regions, &non_image_allocations, &unlocked)?;
     let starts = thread_starts(target.pid.get());
     let headerless_live_code_bases =
         headerless_live_code_bases(&regions, &non_image_allocations, &hidden, &starts);
 
-    let (images, mut skipped) =
+    let (mut images, mut skipped) =
         read_all_images(space, target, &regions, groups, &hidden, main_base)?;
     skipped.over_image_cap = over_image_cap;
 
@@ -308,9 +269,14 @@ fn capture_from_space(
         }
     };
 
-    Ok(CapturedSpace {
+    annotate_images(space.handle(), &mut images);
+
+    Ok(Capture {
+        mode,
+        setup_elapsed,
+        fallback_reason,
         images,
-        non_image_count,
+        executable_non_image_allocations: non_image_count,
         headerless_live_code_bases,
         carve_regions: carve.regions,
         raw_regions: raw.regions,
@@ -318,8 +284,8 @@ fn capture_from_space(
         locked_non_image_bytes: unlocked.locked_bytes,
         raw_bytes_skipped: raw.skipped,
         main_image_missing,
+        main_base_conflict: main_base_conflict(target),
         skipped,
-        hidden_rejected,
     })
 }
 

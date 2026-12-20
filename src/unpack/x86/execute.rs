@@ -7,6 +7,9 @@ use super::emulator::{
 };
 use crate::unpack::x86::step_budget;
 
+const LONG_MODE_SELECTOR: u16 = 0x33; // wow64 heaven's gate into 64-bit code
+const STRING_STEPS_PER_BURN: u64 = 64; // rep iterations charged as one global step
+
 impl Cpu<'_> {
     fn reg(&self, r: Register) -> Option<u64> {
         let full = *self.gpr.get(slot(r)?)?;
@@ -312,7 +315,8 @@ impl Cpu<'_> {
                 Some(())
             }
             Mnemonic::Jmp
-                if matches!(insn.op0_kind(), OpKind::FarBranch16 | OpKind::FarBranch32) =>
+                if matches!(insn.op0_kind(), OpKind::FarBranch16 | OpKind::FarBranch32)
+                    && insn.far_branch_selector() == LONG_MODE_SELECTOR =>
             {
                 step_budget::note_system_call();
                 self.gpr[RAX] = 0; // wow64 gate: syscall taken as success
@@ -428,6 +432,9 @@ impl Cpu<'_> {
 
         while count > 0 {
             self.string_fuel = self.string_fuel.checked_sub(1)?;
+            if self.string_fuel.is_multiple_of(STRING_STEPS_PER_BURN) {
+                step_budget::burn()?;
+            }
             let (si, di) = (self.gpr[RSI], self.gpr[RDI]);
             match kind {
                 StringOp::Movs => {
@@ -686,7 +693,7 @@ impl Cpu<'_> {
             return self.set(insn, 0, dst);
         }
         if count > bits {
-            return self.double_shift_past_word(insn, left, dst, src, count);
+            return None; // count past a 16-bit operand leaves the result undefined
         }
 
         let r = if left {
@@ -701,34 +708,6 @@ impl Cpu<'_> {
             width.top_bit(dst) ^ width.second_top_bit(dst)
         } else {
             (src & 1 == 1) ^ width.top_bit(dst)
-        };
-        self.set_zero_sign_parity(r, width);
-        self.set(insn, 0, r)
-    }
-
-    // 16-bit counts 17-31: undefined, p6 and later shift dst:src:dst
-    fn double_shift_past_word(
-        &mut self,
-        insn: &Instruction,
-        left: bool,
-        dst: u64,
-        src: u64,
-        count: u64,
-    ) -> Option<()> {
-        let r = if left {
-            let joined = (dst << 16) | src;
-            self.flags.cf = (joined >> (32 - count)) & 1 == 1;
-            (((joined << count) | (dst << (count - 16))) >> 16) & 0xFFFF
-        } else {
-            let joined = (src << 16) | dst;
-            self.flags.cf = false;
-            ((joined >> count) | (dst << (32 - count))) & 0xFFFF
-        };
-
-        let width = self.width(insn, 0);
-        self.flags.of = match left {
-            true => self.flags.cf ^ width.top_bit(r),
-            false => width.top_bit(r) ^ width.second_top_bit(r),
         };
         self.set_zero_sign_parity(r, width);
         self.set(insn, 0, r)

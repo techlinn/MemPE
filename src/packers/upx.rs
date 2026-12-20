@@ -13,10 +13,10 @@ use crate::pe::{
     SECTION_RVA_OFFSET, SectionModel, TIMESTAMP_OFFSET,
 };
 use crate::unpack::tables::{
-    DEBUG_TYPE_CODEVIEW, Restoration, codeview_entry, export_forwarders, exports_intact,
-    find_codeview_record, iat_filled, is_free, linker_export_layout, moved_export_directory, place,
-    read_c_string, relocation_blocks, relocations_intact, resource_leaf, resources_intact,
-    restored_or_cleared, unique, walk_resources,
+    DEBUG_TYPE_CODEVIEW, Restoration, codeview_entry, exports_intact, find_codeview_record,
+    iat_filled, is_free, moved_export_directory, place, read_c_string, relocation_blocks,
+    relocations_intact, resource_leaf, resources_intact, restored_or_cleared, unique,
+    walk_resources,
 };
 use crate::unpack::{
     HeaderSource, ImportedFunction, ModuleImports, Origin, PackerId, PackerImports, PackerReport,
@@ -30,7 +30,6 @@ const PACK_HEADER_WINDOW: usize = 0x1000;
 const UNCOMPRESSED_LENGTH_OFFSET: usize = 16;
 const VERSION_LENGTH: usize = 4; // "5.30" before a nul and the magic
 const FILE_HEADER_END: usize = PE_SIGNATURE.len() + FILE_HEADER_SIZE;
-const EXTRA_INFO_SCAN: usize = 0x1000;
 const EXTRA_INFO_OFFSET_SIZE: usize = 4;
 const IMPORT_FIELDS_SIZE: usize = 8;
 const RELOCATION_FIELDS_SIZE: usize = 5;
@@ -173,8 +172,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
             }
             Some(unpacked)
         }
-        Err(refusal) => stub
-            .is_some_and(|stub| stub.recognised)
+        Err(refusal) => (stub.is_some_and(|stub| stub.recognised) || pack_header.is_some())
             .then(|| Unpacked::refused(NAME, version, refusal)),
     }
 }
@@ -213,17 +211,12 @@ fn restore(
     let names = import_names(image, stub, image_start);
     let from_pack_header =
         pack_header.and_then(|header| headers_from_pack_header(bytes, header, image_start));
-    let after_import_list =
-        stub_list.and_then(|list| headers_after_import_list(bytes, list, image_start));
     let scanned = stub
         .into_iter()
         .flat_map(|_| scan_for_stored_headers(bytes, image_start));
 
     let mut refusal = Refusal("no_stored_headers");
-    let candidates = from_pack_header
-        .into_iter()
-        .chain(after_import_list)
-        .chain(scanned);
+    let candidates = from_pack_header.into_iter().chain(scanned);
     for (tried, stored) in candidates.enumerate() {
         if tried == MAX_STORED_CANDIDATES {
             return Err(Refusal("too_many_stored_headers"));
@@ -545,22 +538,6 @@ fn headers_from_pack_header(
         .checked_sub(EXTRA_INFO_OFFSET_SIZE)?;
     let offset = read_u32(bytes, trailer).ok()? as usize;
     stored_headers_at(bytes, image_start.checked_add(offset)?, image_start)
-}
-
-fn headers_after_import_list(
-    bytes: &[u8],
-    list: usize,
-    image_start: usize,
-) -> Option<StoredHeaders> {
-    let list_end = read_import_list(bytes, image_start.checked_add(list)?)?.1;
-    let relocation_end = walk_relocations(bytes, list_end).map(|walk| walk.1);
-    [Some(list_end), relocation_end]
-        .into_iter()
-        .flatten()
-        .find_map(|start| {
-            (start..start.saturating_add(EXTRA_INFO_SCAN))
-                .find_map(|offset| stored_headers_at(bytes, offset, image_start))
-        })
 }
 
 fn scan_for_stored_headers(
@@ -887,31 +864,9 @@ fn restore_exports(restored: &mut [u8], model: &PeModel, packed: &PeImage<'_>) -
             moved_export_directory(packed.bytes(), copy.rva().as_usize(), size, destination)?;
         place(restored, destination, &block)?;
         model.set_directory(restored, EXPORT_DIRECTORY, destination, block.len())?;
-        Some(match linker_order(restored, destination, block.len()) {
-            true => Restoration::Inferred("linker_order"),
-            false => Restoration::Restored,
-        })
+        Some(Restoration::Restored)
     });
     restored_or_cleared(restored, model, EXPORT_DIRECTORY, moved)
-}
-
-fn linker_order(restored: &mut [u8], start: usize, size: usize) -> bool {
-    let end = start.saturating_add(size);
-    let forwarders = export_forwarders(restored, start, |rva| (start..end).contains(&rva));
-    if forwarders.is_empty() {
-        return false;
-    }
-
-    let Some((_, block)) = linker_export_layout(restored, start, &forwarders, Some(start)) else {
-        return false;
-    };
-    match restored.get_mut(start..end).filter(|_| block.len() == size) {
-        Some(target) => {
-            target.copy_from_slice(&block);
-            true
-        }
-        None => false,
-    }
 }
 
 fn guard_flags_cleared(restored: &[u8], model: &PeModel) -> bool {

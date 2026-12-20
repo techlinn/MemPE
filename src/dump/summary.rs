@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::BuildFailure;
 use super::disk_file::OverlayOutcome;
-use crate::capture::{CapturedImage, HiddenRejections, MainBaseConflict, SkippedImages};
+use crate::capture::{CapturedImage, MainBaseConflict, SkippedImages};
 use crate::dump::output_folder::WrittenFile;
 use crate::pe::{ExportStats, PeKind};
 use crate::rebuild::{RebuildCounts, RebuildInfo};
@@ -31,7 +31,6 @@ pub(crate) enum ArtifactKind {
     Image,
     Embedded,
     RawRegion,
-    Sidecar,
 }
 
 impl FileReport {
@@ -40,10 +39,6 @@ impl FileReport {
             && !self.is_main
             && !self.hidden
             && self.rebuild.packer.is_none()
-    }
-
-    pub(super) fn sidecar(base: usize) -> Self {
-        Self::unbuilt(base, None, ArtifactKind::Sidecar)
     }
 
     pub(super) fn raw(base: usize, unreadable_pages: usize) -> Self {
@@ -109,7 +104,6 @@ pub(crate) struct CaptureCounts {
     pub(crate) locked_bytes: usize,
     pub(crate) skipped: SkippedImages,
     pub(crate) raw_bytes_skipped: usize,
-    pub(crate) hidden_rejected: HiddenRejections,
     pub(crate) main_base_conflict: Option<MainBaseConflict>,
     pub(crate) unknown_protection_images: usize,
     pub(crate) unconfirmed_backing: usize,
@@ -198,7 +192,6 @@ impl DumpSummary {
     fn add(&mut self, info: &FileReport) {
         match info.role {
             ArtifactKind::Image => {}
-            ArtifactKind::Sidecar => return,
             ArtifactKind::Embedded => {
                 self.embedded_pes = self.embedded_pes.saturating_add(1);
                 return;
@@ -216,52 +209,28 @@ impl DumpSummary {
         self.rebuilt_images = self.rebuilt_images.saturating_add(1);
         self.counts.add(&rebuild.counts);
         let listed = !info.is_main && !info.hidden;
-        self.dlls = self
-            .dlls
-            .saturating_add(usize::from(listed && rebuild.is_dll));
-        self.other_images = self
-            .other_images
-            .saturating_add(usize::from(listed && !rebuild.is_dll));
-        self.hidden_images = self.hidden_images.saturating_add(usize::from(info.hidden));
+        self.dlls += usize::from(listed && rebuild.is_dll);
+        self.other_images += usize::from(listed && !rebuild.is_dll);
+        self.hidden_images += usize::from(info.hidden);
         self.unreadable_pages = self.unreadable_pages.saturating_add(info.unreadable_pages);
-        self.repaired_headers = self
-            .repaired_headers
-            .saturating_add(usize::from(rebuild.salvaged_headers));
-        self.disk_header_repairs = self
-            .disk_header_repairs
-            .saturating_add(usize::from(rebuild.disk_headers_used));
-        self.fixed_image_bases = self
-            .fixed_image_bases
-            .saturating_add(usize::from(rebuild.fixed_image_base));
-        self.executable_flags_added = self
-            .executable_flags_added
-            .saturating_add(usize::from(rebuild.executable_flag_added));
+        self.repaired_headers += usize::from(rebuild.salvaged_headers);
+        self.disk_header_repairs += usize::from(rebuild.disk_headers_used);
+        self.fixed_image_bases += usize::from(rebuild.fixed_image_base);
+        self.executable_flags_added += usize::from(rebuild.executable_flag_added);
         self.notable_cleared_directories
             .extend(rebuild.notable_cleared_directories.iter().cloned());
-        self.overlays_left = self
-            .overlays_left
-            .saturating_add(usize::from(info.overlay_left));
-        self.overlays_unchecked = self
-            .overlays_unchecked
-            .saturating_add(usize::from(info.overlay_unchecked));
-        self.unlinked_images = self
-            .unlinked_images
-            .saturating_add(usize::from(info.unlinked));
-        self.path_mismatches = self
-            .path_mismatches
-            .saturating_add(usize::from(info.path_mismatch));
-        self.resource_protection = self
-            .resource_protection
-            .saturating_add(usize::from(info.resource_protection));
+        self.overlays_left += usize::from(info.overlay_left);
+        self.overlays_unchecked += usize::from(info.overlay_unchecked);
+        self.unlinked_images += usize::from(info.unlinked);
+        self.path_mismatches += usize::from(info.path_mismatch);
+        self.resource_protection += usize::from(info.resource_protection);
 
         if let Some(packer) = rebuild
             .packer
             .as_ref()
             .filter(|packer| packer.packer != PackerId::Unidentified)
         {
-            self.partly_unpacked = self
-                .partly_unpacked
-                .saturating_add(usize::from(packer.has(State::Failed)));
+            self.partly_unpacked += usize::from(packer.has(State::Failed));
         }
     }
 }

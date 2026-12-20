@@ -9,7 +9,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_INVALID_PARAMETER,
@@ -36,8 +36,8 @@ use windows::Win32::System::SystemInformation::{
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, IsWow64Process2, OpenProcess, OpenProcessToken, OpenThread,
-    PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_VM_READ, QueryFullProcessImageNameW, THREAD_QUERY_INFORMATION,
+    PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    QueryFullProcessImageNameW, THREAD_QUERY_INFORMATION,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -49,7 +49,7 @@ const MAX_MODULES: usize = 4_096;
 const MAX_MODULE_SNAPSHOT_TRIES: usize = 8;
 const WATCH_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 const PROCESS_POLL_DELAY: Duration = Duration::from_millis(100);
-const CAPTURE_DELAY_FILETIME: u64 = 10_000_000;
+const CAPTURE_DELAY_FILETIME: u64 = 10_000_000; // 1 s in 100 ns units, lets the loader and the stub run
 pub(crate) const MAX_PATH_CHARS: usize = 32_768;
 pub(crate) const MAX_REGIONS: usize = 1 << 20;
 pub(crate) const ACCESS_MASK: u32 = 0xFF;
@@ -289,7 +289,7 @@ pub(crate) fn query(pid: ProcessId) -> AppResult<TargetProcess> {
         .to_owned();
     let architecture = get_architecture(&handle)?;
     let created = get_creation_time(&handle)?;
-    let listing = get_modules(pid).map_err(|error| explain_denied_access(pid, error));
+    let listing = get_modules(pid);
     let (modules, module_listing_error) = match listing {
         Ok(modules) => (modules, None),
         Err(error) => (Vec::new(), Some(error)),
@@ -311,55 +311,15 @@ pub(crate) fn query(pid: ProcessId) -> AppResult<TargetProcess> {
     })
 }
 
-pub(crate) enum WatchNotice {
-    Unreachable {
-        pid: ProcessId,
-        error: AppError,
-    },
-    ExitedBeforeCapture {
-        pid: ProcessId,
-    },
-    SeveralMatched {
-        chosen: ProcessId,
-        others: Vec<ProcessId>,
-    },
-}
-
-impl Display for WatchNotice {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unreachable { pid, error } => write!(
-                formatter,
-                "process {} matches but cannot be queried ({error}); it is tried again while it runs",
-                pid.get()
-            ),
-            Self::ExitedBeforeCapture { pid } => write!(
-                formatter,
-                "process {} matched but exited before it could be captured, still waiting",
-                pid.get()
-            ),
-            Self::SeveralMatched { chosen, others } => {
-                let listed = others
-                    .iter()
-                    .map(|pid| pid.get().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(
-                    formatter,
-                    "several new processes match; dumping the oldest, PID {}, and not PID {listed}; pass a PID to dump another",
-                    chosen.get()
-                )
-            }
-        }
-    }
-}
-
-pub(crate) fn watch(name: &str, notify: &mut dyn FnMut(WatchNotice)) -> AppResult<TargetProcess> {
+pub(crate) fn watch(
+    name: &str,
+    notify: &mut dyn FnMut(ProcessId, AppError),
+) -> AppResult<TargetProcess> {
     let mut baseline = matching_pids(name, &list_processes()?);
     let mut reported = HashSet::new();
-    let polls = WATCH_LIMIT.as_millis() / PROCESS_POLL_DELAY.as_millis();
+    let deadline = Instant::now() + WATCH_LIMIT;
 
-    for _poll in 0..polls {
+    while Instant::now() < deadline {
         let entries = list_processes()?;
         let current = matching_pids(name, &entries);
         baseline.retain(|pid| current.contains(pid));
@@ -368,7 +328,7 @@ pub(crate) fn watch(name: &str, notify: &mut dyn FnMut(WatchNotice)) -> AppResul
         let (targets, unreachable) = query_new_targets(&current, &baseline);
         for (pid, error) in unreachable {
             if reported.insert(pid) {
-                notify(WatchNotice::Unreachable { pid, error });
+                notify(pid, error);
             }
         }
 
@@ -376,24 +336,13 @@ pub(crate) fn watch(name: &str, notify: &mut dyn FnMut(WatchNotice)) -> AppResul
             wait_until_capture_time(target.created);
 
             match query(target.pid) {
-                Ok(confirmed) if confirmed.created == target.created => {
-                    let others = other_new_matches(name, &baseline, confirmed.pid)?;
-
-                    if !others.is_empty() {
-                        notify(WatchNotice::SeveralMatched {
-                            chosen: confirmed.pid,
-                            others,
-                        });
+                Ok(confirmed) if confirmed.created == target.created => return Ok(confirmed),
+                Ok(_) => {}
+                Err(error) => {
+                    if reported.insert(target.pid) {
+                        notify(target.pid, error);
                     }
-
-                    return Ok(confirmed);
                 }
-                Ok(_) => notify(WatchNotice::ExitedBeforeCapture { pid: target.pid }),
-                Err(error) if reported.insert(target.pid) => {
-                    let pid = target.pid;
-                    notify(WatchNotice::Unreachable { pid, error });
-                }
-                Err(_) => {}
             }
         }
 
@@ -404,22 +353,6 @@ pub(crate) fn watch(name: &str, notify: &mut dyn FnMut(WatchNotice)) -> AppResul
         "watch timed out after {} hours without a new matching process",
         WATCH_LIMIT.as_secs() / 3600
     )))
-}
-
-fn other_new_matches(
-    name: &str,
-    baseline: &HashSet<ProcessId>,
-    chosen: ProcessId,
-) -> AppResult<Vec<ProcessId>> {
-    let current = matching_pids(name, &list_processes()?);
-    let mut others = current
-        .difference(baseline)
-        .copied()
-        .filter(|pid| *pid != chosen)
-        .collect::<Vec<_>>();
-    others.sort_unstable_by_key(|pid| pid.get());
-
-    Ok(others)
 }
 
 fn oldest(targets: Vec<TargetProcess>) -> Option<TargetProcess> {
@@ -593,22 +526,6 @@ fn get_modules(pid: ProcessId) -> AppResult<Vec<LoadedModule>> {
     }
 
     Err(AppError::new("too many modules were returned"))
-}
-
-fn explain_denied_access(pid: ProcessId, error: AppError) -> AppError {
-    let rights = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
-    let denied = unsafe { OpenProcess(rights, false, pid.get()) }
-        .map(OwnedHandle)
-        .is_err_and(|refusal| refusal.code() == ERROR_ACCESS_DENIED.to_hresult());
-
-    if !denied {
-        return error;
-    }
-
-    AppError::new(
-        "the target refuses memory access; run mempe from an elevated terminal, and note that a \
-         protected process can deny access even to an administrator",
-    )
 }
 
 fn module_snapshot(pid: ProcessId) -> AppResult<OwnedHandle> {
@@ -830,16 +747,20 @@ pub(crate) fn threads(pid: u32) -> AppResult<Vec<u32>> {
         ..Default::default()
     };
     let mut found = Vec::new();
-    let mut more = unsafe { Thread32First(snapshot.raw(), &mut entry) }.is_ok();
+    unsafe { Thread32First(snapshot.raw(), &mut entry) }
+        .map_err(|error| windows_error("Thread32First", error))?;
 
-    while more {
+    loop {
         if entry.th32OwnerProcessID == pid {
             found.push(entry.th32ThreadID);
         }
-        more = unsafe { Thread32Next(snapshot.raw(), &mut entry) }.is_ok();
-    }
 
-    Ok(found)
+        match unsafe { Thread32Next(snapshot.raw(), &mut entry) } {
+            Ok(()) => {}
+            Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(found),
+            Err(error) => return Err(windows_error("Thread32Next", error)),
+        }
+    }
 }
 
 pub(crate) fn thread_starts(pid: u32) -> Vec<usize> {

@@ -115,6 +115,7 @@ impl InjectedHandler {
         let process = child.process.raw();
         let mut answered = None;
         let mut cache = CodeCache::new(process, self.kind, image.span.end);
+        let mut virtualized_entry_calls = 0;
 
         while Instant::now() < deadline {
             image.trap.arm(process);
@@ -135,12 +136,21 @@ impl InjectedHandler {
                 AppError::new("could not read the stack where the program started")
             })?;
 
+            let handed_over = matches!(hit, Hit::Program(_))
+                && stop_point::entered_by_windows(process, image, &frame);
+            if matches!(hit, Hit::Program(_))
+                && !handed_over
+                && stop_point::called_by_virtualized_entry(process, image, &frame)
+            {
+                virtualized_entry_calls += 1; // the first is its setup, a later handover is the better stop
+            }
+
             match hit {
                 Hit::Returns { caller, stack } => {
                     self.answer_resume(process, context, caller, stack)?;
                     answered = Some(serial);
                 }
-                Hit::Program(stop) if stop_point::entered_by_windows(process, image, &frame) => {
+                Hit::Program(stop) if handed_over || virtualized_entry_calls > 1 => {
                     child.freeze()?;
                     image.trap.release(process);
                     remote_memory::free(process, self.code);

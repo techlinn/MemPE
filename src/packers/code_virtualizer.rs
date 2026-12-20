@@ -3,10 +3,11 @@ use std::ops::Range;
 
 use iced_x86::{FlowControl, Mnemonic};
 
-use super::oreans::{opens_section_or_follows_padding, same_register_move};
+use super::oreans::same_register_move;
 use super::{Packer, entry_jumps};
+use crate::pe::bytes::read_u32;
 use crate::pe::{EXCEPTION_DIRECTORY, PeImage, PeModel, SectionModel};
-use crate::unpack::tables::{point_at_kept_exception_table, restore_kept_exception_table};
+use crate::unpack::tables::{Restoration, point_at_kept_exception_table};
 use crate::unpack::x86::branches::{
     REL32_LEN, decode_one, is_near_immediate, rel32_sites, rel32_target,
 };
@@ -89,8 +90,6 @@ fn find(image: &PeImage<'_>) -> Option<Machine> {
                 "block_filler"
             } else if away && contexts.get(&first).copied().unwrap_or(false) {
                 "context_save"
-            } else if away && opens_section_or_follows_padding(bytes, &code, entry.site) {
-                "function_start"
             } else {
                 return None;
             };
@@ -106,7 +105,7 @@ fn find(image: &PeImage<'_>) -> Option<Machine> {
     let bridged: HashMap<usize, usize> = entries
         .iter()
         .filter(|entry| bytes.get(entry.site) == Some(&JUMP_REL32))
-        .map(|entry| (entry.site - REL32_LEN, entry.machine))
+        .filter_map(|entry| Some((entry.site.checked_sub(REL32_LEN)?, entry.machine)))
         .collect();
     for entry in &mut entries {
         if bytes.get(entry.site) == Some(&CALL_REL32)
@@ -145,6 +144,15 @@ fn find(image: &PeImage<'_>) -> Option<Machine> {
             .checked_sub(MIN_FILLER * 2)
             .is_some_and(|at| filler_at(bytes, at))
     });
+
+    let program_entry = read_u32(bytes, model.entry_point_offset).ok();
+    let entry_section = program_entry.and_then(|entry| section_of(entry as usize));
+    let beside_entry =
+        |entry: &Entry| entry_section.is_some() && section_of(entry.site) == entry_section;
+    if !entries.iter().chain(&strings).any(beside_entry) {
+        return None; // cv leaves the entry point in the program's own code
+    }
+
     let machine = Machine {
         strings: strings.len(),
         entries,
@@ -273,11 +281,10 @@ fn unpack(image: &PeImage<'_>, _origin: &Origin<'_>) -> Option<Unpacked> {
     let copied_into_code = model
         .directory(&restored, EXCEPTION_DIRECTORY)
         .is_some_and(|table| in_code(model, table.rva().as_usize()));
-    if copied_into_code {
-        let exceptions = restore_kept_exception_table(&mut restored, model);
-        report.record(Part::Exceptions, exceptions);
-    } else if let Some(exceptions) = point_at_kept_exception_table(&mut restored, model) {
-        report.record(Part::Exceptions, exceptions);
+    match point_at_kept_exception_table(&mut restored, model) {
+        Some(exceptions) => report.record(Part::Exceptions, exceptions),
+        None if copied_into_code => report.record(Part::Exceptions, Restoration::Lost),
+        None => {}
     }
     describe(&machine, &mut report);
 

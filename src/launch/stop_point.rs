@@ -17,6 +17,9 @@ const PROCESS_ATTACH: usize = 1;
 const TLS_ARGUMENTS: usize = 3;
 const MAX_TLS_CALLBACKS: usize = 64;
 const LONGEST_CALL: usize = 7;
+const MAX_ENTRY_SLOTS: usize = 16; // an entry's own frame, without the vm context its exit pops
+const CALL_REL32: u8 = 0xE8;
+const CALL_REL32_LEN: usize = 5;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Reached {
@@ -147,6 +150,44 @@ pub(super) fn entered_by_windows(process: HANDLE, image: &Image, frame: &StopFra
         }
         false => from_windows(),
     }
+}
+
+pub(super) fn called_by_virtualized_entry(
+    process: HANDLE,
+    image: &Image,
+    frame: &StopFrame,
+) -> bool {
+    let width = image.kind.pointer_width();
+    let returns_from = |address: usize| returns_into_call(process, image.kind, address);
+    let Some(caller) = read_pointer(process, frame.sp, image.kind) else {
+        return false;
+    };
+
+    let from_packer = image.span.contains(&caller) && !image.trap.covers(caller);
+    if image.library || !from_packer || follows_direct_call(process, caller) {
+        return false; // a vm exit pushes its return itself, a return after a call is a stale one
+    }
+
+    for slot in (1..=MAX_ENTRY_SLOTS).map(|index| frame.sp + index * width) {
+        let Some(value) = read_pointer(process, slot, image.kind) else {
+            return false;
+        };
+
+        if in_start_module(process, value) && returns_from(value) {
+            return true;
+        }
+        if image.trap.covers(value) && returns_from(value) {
+            return false; // a program frame lies between, so the program already started
+        }
+    }
+    false
+}
+
+fn follows_direct_call(process: HANDLE, address: usize) -> bool {
+    let mut opcode = [0u8; 1];
+    address
+        .checked_sub(CALL_REL32_LEN)
+        .is_some_and(|call| read(process, call, &mut opcode) && opcode[0] == CALL_REL32)
 }
 
 fn entry_reason(process: HANDLE, image: &Image, frame: &StopFrame) -> Option<Option<usize>> {

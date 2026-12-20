@@ -6,6 +6,7 @@ use std::ops::{Range, RangeInclusive};
 use iced_x86::{FlowControl, Instruction};
 
 use super::demutation::Payload;
+use super::freed_code::FreedCode;
 use super::layout::Layout;
 use super::{IAT_SECTION, THUNK_SECTION};
 use crate::pe::bytes::write_pointer;
@@ -14,7 +15,7 @@ use crate::pe::{IAT_DIRECTORY, PeKind, PeModel};
 use crate::unpack::tables::{SectionKind, append, next_section_rva};
 use crate::unpack::wrapped_imports::wrapped_import;
 use crate::unpack::x86::branches::{
-    CALL_REL32, JUMP_REL32, REL32_LEN, direct_branches, is_near_immediate, rel32_sites,
+    Branch, CALL_REL32, JUMP_REL32, REL32_LEN, direct_branches, is_near_immediate, rel32_sites,
     rel32_target,
 };
 use crate::unpack::x86::opcodes::{
@@ -119,9 +120,8 @@ impl Unresolved {
         for (why, count) in &self.counts {
             report.fact(why.key(), count);
         }
-
         if self.truncated {
-            report.fact("sites_read_max", MAX_STUB_SITES);
+            report.fact("site_scan_truncated", 1);
         }
     }
 }
@@ -136,30 +136,36 @@ pub(super) struct Found {
     pub(super) placed_by_branches: usize,
 }
 
-pub(super) fn is_stub(
-    bytes: &[u8],
-    origin: &Origin<'_>,
-    bits: u32,
-    site: usize,
-    bare: bool,
-) -> bool {
-    matches!(
-        read_site(bytes, origin, bits, site, bare),
-        Reading::Import(_) | Reading::NopOrJunk { .. } | Reading::Unresolved(Why::Conflict)
-    )
+#[derive(Clone, Copy)]
+pub(super) struct StubReading {
+    pub(super) is_stub: bool,
+    pub(super) api: Option<u64>,
 }
 
-pub(super) fn stub_target(
+pub(super) fn read_stub(
     bytes: &[u8],
     origin: &Origin<'_>,
     bits: u32,
     site: usize,
     bare: bool,
-) -> Option<u64> {
+) -> StubReading {
     match read_site(bytes, origin, bits, site, bare) {
-        Reading::Import(import) => Some(import.target),
-        Reading::NopOrJunk { call, .. } => Some(call.target),
-        _ => None,
+        Reading::Import(import) => StubReading {
+            is_stub: true,
+            api: Some(import.target),
+        },
+        Reading::NopOrJunk { call, .. } => StubReading {
+            is_stub: true,
+            api: Some(call.target),
+        },
+        Reading::Unresolved(Why::Conflict) => StubReading {
+            is_stub: true,
+            api: None,
+        },
+        _ => StubReading {
+            is_stub: false,
+            api: None,
+        },
     }
 }
 
@@ -240,27 +246,25 @@ fn unresolved_reason(failure: x86::Failure) -> Option<Why> {
 pub(super) fn recover_imports(
     bytes: &[u8],
     layout: &Layout,
-    code: &[Range<usize>],
+    freed: &FreedCode,
     mutated: &[Range<usize>],
     payload: &Payload<'_>,
     origin: &Origin<'_>,
     mut linked: HashSet<String>,
 ) -> Found {
+    let code = &freed.live;
     let bits = payload.bits;
-    let stubs = layout.stubs.clone().unwrap_or(layout.block.clone());
     let base = origin.base as u64;
-    let mut unresolved = Unresolved::default();
+    let reader = SiteReader {
+        bytes,
+        origin,
+        bits,
+        mutated,
+        known: RefCell::default(),
+    };
+    let stubs = layout.stubs.clone().unwrap_or(layout.block.clone());
     let into_stub = |target: usize| stubs.contains(&target) && !covers(mutated, target);
 
-    let readings = RefCell::new(HashMap::<usize, Reading>::new());
-    let reading = |at: usize| -> Reading {
-        if let Some(known) = readings.borrow().get(&at) {
-            return known.clone();
-        }
-        let fresh = read_site(bytes, origin, bits, at, covers(mutated, at));
-        readings.borrow_mut().insert(at, fresh.clone());
-        fresh
-    };
     let after_stub = |insn: &Instruction| {
         let site = usize::try_from(insn.ip().checked_sub(base)?).ok()?;
         let target = usize::try_from(insn.near_branch_target().checked_sub(base)?).ok()?;
@@ -271,9 +275,9 @@ pub(super) fn recover_imports(
         let stub_site = branch
             && is_near_immediate(insn)
             && into_stub(target)
-            && readings.borrow().len() < MAX_STUB_SITES;
+            && reader.known.borrow().len() < MAX_STUB_SITES;
 
-        match stub_site.then(|| reading(site))? {
+        match stub_site.then(|| reader.read(site))? {
             Reading::Import(import) => Some(base + (import.site + import.len) as u64),
             _ => None,
         }
@@ -283,119 +287,196 @@ pub(super) fn recover_imports(
     let mut branches = direct_branches(bytes, base, bits, code, &resume);
     branches.sort_by_key(|branch| branch.site);
     branches.dedup_by_key(|branch| branch.site);
-    let targets: HashSet<usize> = branches.iter().map(|branch| branch.target).collect();
-    let mut placed = HashSet::new();
-    let mut by_landing = |call: &Import, nop: &Import| {
-        let site = choose_by_landing(call, nop, &targets);
-        placed.extend(site.as_ref().map(|site| site.site));
-        site
+    let mut sweep = StubSweep {
+        targets: branches.iter().map(|branch| branch.target).collect(),
+        ..StubSweep::default()
     };
 
     let mut decoded = Vec::new();
-    let mut read = HashSet::new();
     let mut vm_entries = BTreeSet::new();
-    let mut sites = 0;
     for branch in branches {
         if covers(mutated, branch.target) {
             continue;
         }
         if !into_stub(branch.target) {
-            let into_vm = layout.block.contains(&branch.target);
-            if into_vm {
-                vm_entries.insert(branch.target);
-            }
-            let undersized = layout.undersized.as_ref().is_some_and(|section| {
-                section.contains(&branch.target) && !section.contains(&branch.site)
-            });
-            unresolved.add(Why::PackerCode, usize::from(into_vm));
-            unresolved.add(Why::SmallSection, usize::from(undersized));
+            vm_entries.extend(sweep.left_in_packer(layout, &branch));
             continue;
         }
-        if sites >= MAX_STUB_SITES {
-            unresolved.truncated = true;
+        if !sweep.count_site() {
             break;
         }
 
-        sites += 1;
-        read.insert(branch.site);
-        match reading(branch.site) {
-            Reading::Import(site) => decoded.push(site),
-            Reading::NopOrJunk { call, nop } => match by_landing(&call, &nop) {
-                Some(site) => decoded.push(site),
-                None => unresolved.add(Why::Conflict, 1),
-            },
-            Reading::Unresolved(why) => unresolved.add(why, 1),
-            Reading::Stray => unresolved.add(Why::Stray, 1),
-        }
+        sweep.read.insert(branch.site);
+        decoded.extend(sweep.take(reader.read(branch.site), None));
     }
-    let decoded_sites = sites;
-    let mut kept = drop_overlaps(decoded, &mut unresolved);
+    let decoded_sites = sweep.sites;
+    let mut kept = drop_overlaps(decoded, &mut sweep.unresolved);
 
-    let missed = rel32_sites(bytes, code, &[CALL_REL32, JUMP_REL32])
-        .filter(|(at, target)| !read.contains(at) && into_stub(*target))
-        .map(|(at, _)| at);
+    let missed: Vec<usize> = rel32_sites(bytes, code, &[CALL_REL32, JUMP_REL32])
+        .filter(|(at, target)| !sweep.read.contains(at) && into_stub(*target))
+        .map(|(at, _)| at)
+        .collect();
     let mut recovered = Vec::new();
     for at in missed {
-        if sites >= MAX_STUB_SITES {
-            unresolved.truncated = true;
+        if !sweep.count_site() {
             break;
         }
-
-        sites += 1;
-        match read_site(bytes, origin, bits, at, covers(mutated, at)) {
-            Reading::Import(site) if !overlaps_any(&site, &kept) => recovered.push(site),
-            Reading::NopOrJunk { call, nop } => match by_landing(&call, &nop) {
-                Some(site) if !overlaps_any(&site, &kept) => recovered.push(site),
-                Some(_) => {}
-                None => unresolved.add(Why::Conflict, 1),
-            },
-            Reading::Import(_) | Reading::Stray => {}
-            Reading::Unresolved(why) => unresolved.add(why, 1),
-        }
+        recovered.extend(sweep.take(reader.fresh(at, covers(mutated, at)), Some(&kept)));
     }
+    kept.extend(drop_overlaps(recovered, &mut sweep.unresolved));
 
-    kept.extend(drop_overlaps(recovered, &mut unresolved));
+    let parked_calls = reader.parked_calls(freed, &sweep.read, &kept);
+    kept.extend(drop_overlaps(parked_calls, &mut sweep.unresolved));
 
-    // x64 vmp parks stubs in freed leaf bodies too
+    // and from mutated code
     let in_program = |target: usize| layout.code.iter().any(|range| range.contains(&target));
-    let parked: Vec<Import> = direct_branches(bytes, base, bits, mutated, &resume)
+    let from_mutated = direct_branches(bytes, base, bits, mutated, &resume)
         .into_iter()
         .filter(|branch| in_program(branch.target) && !covers(mutated, branch.target))
-        .filter(|branch| !read.contains(&branch.site))
-        .filter_map(
-            |branch| match read_site(bytes, origin, bits, branch.site, true) {
-                Reading::Import(site) if !overlaps_any(&site, &kept) => Some(site),
-                _ => None,
-            },
-        )
-        .collect();
-    kept.extend(drop_overlaps(parked, &mut unresolved));
+        .filter(|branch| !sweep.read.contains(&branch.site))
+        .map(|branch| (branch.site, true));
+    let from_mutated = reader.unclaimed(from_mutated, &kept);
+    kept.extend(drop_overlaps(from_mutated, &mut sweep.unresolved));
     kept.sort_by_key(|site| site.site);
 
-    linked.extend(
-        kept.iter()
-            .filter(|site| !site.wrapper)
-            .filter_map(|site| module_of(origin, site.target)),
-    );
-
-    let before = kept.len();
-    let kept: Vec<Import> = kept
-        .into_iter()
-        .filter(|site| !site.wrapper || from_linked(origin, &linked, site.target))
-        .collect();
-    unresolved.add(Why::NotAnExport, before - kept.len());
+    let kept = keep_linked(kept, origin, &mut linked, &mut sweep.unresolved);
 
     Found {
         placed_by_branches: kept
             .iter()
-            .filter(|site| placed.contains(&site.site))
+            .filter(|site| sweep.placed.contains(&site.site))
             .count(),
         resolved: kept,
         virtualized: Vec::new(),
         vm_entries,
         linked,
-        unresolved,
+        unresolved: sweep.unresolved,
         sites: decoded_sites,
+    }
+}
+
+struct SiteReader<'a> {
+    bytes: &'a [u8],
+    origin: &'a Origin<'a>,
+    bits: u32,
+    mutated: &'a [Range<usize>],
+    known: RefCell<HashMap<usize, Reading>>,
+}
+
+impl SiteReader<'_> {
+    // cached: its size is the budget the branch walk checks
+    fn read(&self, at: usize) -> Reading {
+        if let Some(known) = self.known.borrow().get(&at) {
+            return known.clone();
+        }
+        let fresh = self.fresh(at, covers(self.mutated, at));
+        self.known.borrow_mut().insert(at, fresh.clone());
+        fresh
+    }
+
+    fn fresh(&self, at: usize, bare: bool) -> Reading {
+        read_site(self.bytes, self.origin, self.bits, at, bare)
+    }
+
+    // x64 vmp parks stubs in the bodies it freed, called from program code
+    fn parked_calls(
+        &self,
+        freed: &FreedCode,
+        read: &HashSet<usize>,
+        kept: &[Import],
+    ) -> Vec<Import> {
+        let mut parking: Vec<Range<usize>> = freed
+            .parking
+            .iter()
+            .filter(|body| {
+                let entry = body.start - REL32_LEN;
+                !matches!(
+                    self.read(entry),
+                    Reading::Import(_) | Reading::NopOrJunk { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        parking.sort_by_key(|body| body.start);
+
+        let into_parked = |target: usize| covers(&parking, target) && !covers(self.mutated, target);
+        let calls = rel32_sites(self.bytes, &freed.live, &[CALL_REL32, JUMP_REL32])
+            .filter(|(at, target)| !read.contains(at) && into_parked(*target))
+            .map(|(at, _)| (at, covers(self.mutated, at)));
+        self.unclaimed(calls, kept)
+    }
+
+    fn unclaimed(
+        &self,
+        sites: impl Iterator<Item = (usize, bool)>,
+        kept: &[Import],
+    ) -> Vec<Import> {
+        sites
+            .filter_map(|(at, bare)| match self.fresh(at, bare) {
+                Reading::Import(site) if !overlaps_any(&site, kept) => Some(site),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+// the calls into the stub section, read one by one under a shared budget
+#[derive(Default)]
+struct StubSweep {
+    targets: HashSet<usize>,
+    read: HashSet<usize>,
+    placed: HashSet<usize>,
+    unresolved: Unresolved,
+    sites: usize,
+}
+
+impl StubSweep {
+    // a branch past the stubs: into the vm, or into a section too small to hold stubs
+    fn left_in_packer(&mut self, layout: &Layout, branch: &Branch) -> Option<usize> {
+        let into_vm = layout.block.contains(&branch.target);
+        let undersized = layout.undersized.as_ref().is_some_and(|section| {
+            section.contains(&branch.target) && !section.contains(&branch.site)
+        });
+        self.unresolved.add(Why::PackerCode, usize::from(into_vm));
+        self.unresolved
+            .add(Why::SmallSection, usize::from(undersized));
+
+        into_vm.then_some(branch.target)
+    }
+
+    fn count_site(&mut self) -> bool {
+        if self.sites >= MAX_STUB_SITES {
+            self.unresolved.truncated = true;
+            return false;
+        }
+        self.sites += 1;
+        true
+    }
+
+    // a later sweep skips what overlaps the kept sites, and what reads as nothing at all
+    fn take(&mut self, reading: Reading, claimed: Option<&[Import]>) -> Option<Import> {
+        let free = |site: &Import| claimed.is_none_or(|kept| !overlaps_any(site, kept));
+
+        match reading {
+            Reading::Import(site) => free(&site).then_some(site),
+            Reading::NopOrJunk { call, nop } => {
+                let Some(site) = choose_by_landing(&call, &nop, &self.targets) else {
+                    self.unresolved.add(Why::Conflict, 1);
+                    return None;
+                };
+                self.placed.insert(site.site);
+                free(&site).then_some(site)
+            }
+            Reading::Unresolved(why) => {
+                self.unresolved.add(why, 1);
+                None
+            }
+            Reading::Stray => {
+                self.unresolved
+                    .add(Why::Stray, usize::from(claimed.is_none()));
+                None
+            }
+        }
     }
 }
 
@@ -429,6 +510,28 @@ pub(super) fn virtualized_calls<'a>(
         .collect()
 }
 
+// a wrapper counts only when its api lives in a dll the program links or a plain stub calls
+fn keep_linked(
+    kept: Vec<Import>,
+    origin: &Origin<'_>,
+    linked: &mut HashSet<String>,
+    unresolved: &mut Unresolved,
+) -> Vec<Import> {
+    linked.extend(
+        kept.iter()
+            .filter(|site| !site.wrapper)
+            .filter_map(|site| module_of(origin, site.target)),
+    );
+
+    let before = kept.len();
+    let kept: Vec<Import> = kept
+        .into_iter()
+        .filter(|site| !site.wrapper || from_linked(origin, linked, site.target))
+        .collect();
+    unresolved.add(Why::NotAnExport, before - kept.len());
+    kept
+}
+
 fn from_linked(origin: &Origin<'_>, linked: &HashSet<String>, api: u64) -> bool {
     module_of(origin, api).is_some_and(|module| linked.contains(&module))
 }
@@ -454,6 +557,7 @@ pub(super) fn rebuild(
     msvc: bool,
     origin: &Origin<'_>,
     landings: &HashSet<usize>,
+    live_slots: Vec<u32>,
 ) -> Option<Rebuilt> {
     let targets: Vec<u64> = found
         .resolved
@@ -524,6 +628,7 @@ pub(super) fn rebuild(
             rva,
             size,
             names: NameHints::new(),
+            live_slots,
         },
         thunked: if placed { thunked.len() } else { 0 },
         stranded: if placed { 0 } else { thunked.len() },

@@ -103,10 +103,17 @@ fn stack_base(bits: u32) -> u64 {
     }
 }
 
-pub(super) fn exec_bases(bits: u32, taken: impl Fn(&Range<u64>) -> bool) -> Option<(u64, u64)> {
-    let stack = clear_base(stack_base(bits), FUNCTION_STACK_SIZE, 0, bits, &taken)?;
-    let teb = clear_base(teb_base(bits), THREAD_BLOCKS, TEB_LANE, bits, &taken)?;
-    Some((stack, teb))
+fn taken_by<'m>(
+    image: &[u8],
+    image_base: u64,
+    outside: Option<&'m ProcessMemory<'m>>,
+) -> impl Fn(&Range<u64>) -> bool + 'm {
+    let image_length = image.len() as u64;
+    move |range| {
+        overlaps(range, image_base, image_length)
+            || outside
+                .is_some_and(|memory| memory.overlaps(&(range.start as usize..range.end as usize)))
+    }
 }
 
 pub(super) fn overlaps(range: &Range<u64>, start: u64, length: u64) -> bool {
@@ -147,8 +154,14 @@ pub(super) struct Cpu<'a> {
     pub(super) xmm: [u128; 16],
     pub(super) string_fuel: u64,
     pub(super) outside: Option<&'a ProcessMemory<'a>>,
-    pub(super) unmapped: Option<u64>,
+    pub(super) unmapped: Option<Unmapped>,
     arena: Option<Range<u64>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Unmapped {
+    Noise(u64),
+    Zero,
 }
 
 struct Region {
@@ -346,7 +359,7 @@ fn observe(
         &[RAX, RBX, RSP, RBP, RSI, RDI]
     };
 
-    let mut cpu = Cpu::new_exec(image, image_base, bits)?;
+    let mut cpu = Cpu::new_exec(image, image_base, bits, None)?;
     let stack = cpu.gpr[RSP];
     cpu.poison_registers(u64::from(matches!(arguments, Arguments::Pointers)));
 
@@ -430,10 +443,9 @@ pub(crate) fn same_behaviour(
 
     let finished = |run: &Behaviour| run.left_to.is_some();
     let conclusive = runs.iter().any(|(packed, _)| finished(packed));
-    let alike = runs
-        .iter()
-        .filter(|(packed, _)| finished(packed))
-        .all(|(packed, clean)| packed == clean);
+    let alike = runs.iter().all(|(packed, clean)| {
+        finished(packed) == finished(clean) && (!finished(packed) || packed == clean)
+    });
     conclusive && alike
 }
 
@@ -451,12 +463,7 @@ impl<'a> Cpu<'a> {
         bits: u32,
         outside: Option<&'a ProcessMemory<'a>>,
     ) -> Option<Self> {
-        let taken = |range: &Range<u64>| {
-            overlaps(range, image_base, image.len() as u64)
-                || outside.is_some_and(|memory| {
-                    memory.overlaps(&(range.start as usize..range.end as usize))
-                })
-        };
+        let taken = taken_by(image, image_base, outside);
         let stack = clear_base(stack_base(bits), STUB_STACK_SIZE, 0, bits, taken)?;
 
         let mut cpu = Self::on_stack(image, image_base, bits, stack, STUB_STACK_SIZE);
@@ -500,20 +507,16 @@ impl<'a> Cpu<'a> {
         cpu
     }
 
-    pub(super) fn new_exec(image: &'a [u8], image_base: u64, bits: u32) -> Option<Self> {
-        let in_image = |range: &Range<u64>| overlaps(range, image_base, image.len() as u64);
-        let (stack, teb) = exec_bases(bits, in_image)?;
-
-        Some(Self::new_exec_at(image, image_base, bits, stack, teb))
-    }
-
-    pub(super) fn new_exec_at(
+    pub(super) fn new_exec(
         image: &'a [u8],
         image_base: u64,
         bits: u32,
-        stack_base: u64,
-        teb_base: u64,
-    ) -> Self {
+        outside: Option<&'a ProcessMemory<'a>>,
+    ) -> Option<Self> {
+        let taken = taken_by(image, image_base, outside);
+        let stack_base = clear_base(stack_base(bits), FUNCTION_STACK_SIZE, 0, bits, &taken)?;
+        let teb_base = clear_base(teb_base(bits), THREAD_BLOCKS, TEB_LANE, bits, &taken)?;
+
         let teb = if bits == 64 { TEB_64 } else { TEB_32 };
         let peb_base = teb_base + PEB_AFTER_TEB;
         let mut cpu = Cpu {
@@ -523,6 +526,7 @@ impl<'a> Cpu<'a> {
                 Region::thread_block(teb_base),
                 Region::thread_block(peb_base),
             ],
+            outside,
             ..Self::on_stack(image, image_base, bits, stack_base, FUNCTION_STACK_SIZE)
         };
 
@@ -544,7 +548,7 @@ impl<'a> Cpu<'a> {
             cpu.write_mem(teb_base, ptr, SEH_CHAIN_END);
         }
 
-        cpu
+        Some(cpu)
     }
 
     fn covers(&self, range: &Range<u64>) -> bool {
@@ -562,7 +566,7 @@ impl<'a> Cpu<'a> {
     }
 
     fn pass_small_arguments(&mut self, stack: u64) -> Option<()> {
-        self.unmapped = Some(SMALL_SEED);
+        self.unmapped = Some(Unmapped::Noise(SMALL_SEED));
         self.pass_arguments(stack, |k| (k * 7 + 3) % SMALL_ARGUMENT)
     }
 
@@ -733,11 +737,10 @@ impl<'a> Cpu<'a> {
                 return Next::Stop(cpu.returned(frame, &marks, &seeds).ok_or(Failure::Mismatch));
             }
             if !cpu.in_image(cpu.rip) {
-                let reached_api = plausible(cpu.rip, cpu.bits);
-                return Next::Stop(cpu.escaped(frame, &marks, &seeds).ok_or(match reached_api {
-                    true => Failure::Mismatch,
-                    false => Failure::Coincidence,
-                }));
+                if !plausible(cpu.rip, cpu.bits) {
+                    return Next::Stop(Err(Failure::Coincidence));
+                }
+                return Next::Stop(cpu.escaped(frame, &marks, &seeds).ok_or(Failure::Mismatch));
             }
             Next::Go
         });
@@ -936,10 +939,17 @@ impl<'a> Cpu<'a> {
                 return region.read(offset);
             }
         }
-        if let Some(seed) = self.unmapped {
+        if let Some(Unmapped::Noise(seed)) = self.unmapped {
             return Some(noise_byte(seed, addr));
         }
-        self.outside?.byte(usize::try_from(addr).ok()?)
+
+        let captured = self
+            .outside
+            .and_then(|memory| memory.byte(usize::try_from(addr).ok()?));
+        match self.unmapped {
+            Some(Unmapped::Zero) => Some(captured.unwrap_or(0)),
+            _ => captured,
+        }
     }
 
     fn write_byte(&mut self, addr: u64, value: u8) -> Option<()> {

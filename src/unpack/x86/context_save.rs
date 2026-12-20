@@ -67,10 +67,9 @@ pub(crate) fn entry_kind<'a>(
     start: u64,
     outside: Option<&'a ProcessMemory<'a>>,
 ) -> EntryKind {
-    let Some(mut cpu) = Cpu::new_exec(image, base, bits) else {
+    let Some(mut cpu) = Cpu::new_exec(image, base, bits, outside) else {
         return EntryKind::Unknown;
     };
-    cpu.outside = outside;
     let program = cpu.poison_registers(0);
     cpu.rip = start;
 
@@ -191,10 +190,9 @@ pub(crate) fn call_returns<'a>(
     site: u64,
     outside: Option<&'a ProcessMemory<'a>>,
 ) -> bool {
-    let Some(mut cpu) = Cpu::new_exec(image, base, bits) else {
+    let Some(mut cpu) = Cpu::new_exec(image, base, bits, outside) else {
         return false;
     };
-    cpu.outside = outside;
     cpu.poison_registers(0);
     cpu.rip = site;
 
@@ -248,14 +246,25 @@ fn writes(access: OpAccess) -> bool {
     )
 }
 
+fn on_stack(insn: &Instruction) -> bool {
+    matches!(
+        insn.memory_base().full_register(),
+        Register::RSP | Register::RBP | Register::ESP | Register::EBP
+    )
+}
+
 // a mutated prolog trades its pushes for movs
 fn stored_register(insn: &Instruction, bits: u32) -> Option<Register> {
     let register = match (insn.mnemonic(), insn.op0_kind()) {
         (Mnemonic::Push, OpKind::Register) => insn.op0_register(),
-        (Mnemonic::Mov | Mnemonic::Xchg, OpKind::Memory) if insn.op1_kind() == OpKind::Register => {
+        (Mnemonic::Mov | Mnemonic::Xchg, OpKind::Memory)
+            if insn.op1_kind() == OpKind::Register && on_stack(insn) =>
+        {
             insn.op1_register()
         }
-        (Mnemonic::Xchg, OpKind::Register) if insn.op1_kind() == OpKind::Memory => {
+        (Mnemonic::Xchg, OpKind::Register)
+            if insn.op1_kind() == OpKind::Memory && on_stack(insn) =>
+        {
             insn.op0_register()
         }
         _ => return None,

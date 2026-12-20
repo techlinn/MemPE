@@ -10,6 +10,8 @@ mod sections;
 
 use std::ops::Range;
 
+use iced_x86::Instruction;
+
 use crate::packers::{NAMED_BY_CONTENTS, Packer, sections_before};
 use crate::pe::bytes::read_u32;
 use crate::pe::{
@@ -22,13 +24,15 @@ use crate::unpack::tables::{
     restore_relocation_directory,
 };
 use crate::unpack::x86::branches::{Branch, JUMP_REL32, direct_branches, rel32_target};
-use crate::unpack::x86::opcodes::INT3;
+use crate::unpack::x86::opcodes::{INT3, JUMP_REL8};
 use crate::unpack::x86::{StubRunner, WrapperLeadsTo};
 use crate::unpack::{Origin, PackerId, PackerReport, Part, Unpacked};
 
 const WINLICENSE_SECTION: &[u8] = b".winlice";
 const SECTION_NAMES: [&[u8]; 3] = [b".themida", WINLICENSE_SECTION, b".boot"];
 const MIN_ENGINE_SECTION: u32 = 0x8_0000;
+const SDK_MARKER_HEAD: [u8; 5] = [JUMP_REL8, 0x10, b'W', b'L', b' ']; // ThemidaSDK start marker, the part 3.2.4 keeps
+pub(super) const SDK_MARKER_LEN: usize = 2 + 0x10; // jmp short plus the body it skips
 const FUNCTION_ALIGNMENT: usize = 16;
 const FUNCTION_BEGIN: usize = 0;
 const UNWIND_FLAGS_SHIFT: u8 = 3;
@@ -79,10 +83,10 @@ impl Functions {
             .get(after.checked_sub(1)?)
             .filter(|extent| extent.contains(&at))
     }
+}
 
-    pub(super) fn starts(&self) -> impl Iterator<Item = usize> + '_ {
-        self.0.iter().map(|extent| extent.start)
-    }
+pub(super) fn sdk_marker_at(bytes: &[u8], at: usize) -> bool {
+    bytes.get(at..at + SDK_MARKER_HEAD.len()) == Some(&SDK_MARKER_HEAD[..])
 }
 
 pub(super) fn aligned_or_after_int3(image: &[u8], at: usize) -> bool {
@@ -159,7 +163,11 @@ impl<'a> Packed<'a> {
 
     fn branches(&self, restored: &[u8]) -> Vec<Branch> {
         let runner = self.runner();
-        direct_branches(restored, runner.base, runner.bits, &self.code, &|_| None)
+        let over_marker = |insn: &Instruction| {
+            let at = usize::try_from(insn.ip().checked_sub(runner.base)?).ok()?;
+            sdk_marker_at(restored, at).then(|| insn.near_branch_target())
+        };
+        direct_branches(restored, runner.base, runner.bits, &self.code, &over_marker)
     }
 
     fn branches_into_tail(&self, restored: &[u8]) -> Vec<Branch> {

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,6 @@ use crate::{AppError, AppResult};
 const OUTPUT_DIRECTORY: &str = "mempe";
 const MAX_NAME_CHARS: usize = 180;
 const MAX_NAME_ATTEMPTS: u32 = 100_000;
-const MAX_TEMP_ATTEMPTS: usize = 1_024;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum CollisionPolicy {
@@ -41,19 +40,6 @@ pub(crate) struct OutputFile<T> {
 pub(crate) struct WrittenFile<T> {
     pub(crate) path: PathBuf,
     pub(crate) context: T,
-}
-
-struct TempFile {
-    path: PathBuf,
-    saved: bool,
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        if !self.saved {
-            let _ignored = fs::remove_file(&self.path);
-        }
-    }
 }
 
 pub(crate) fn prepare(folder: Option<PathBuf>) -> AppResult<Option<OutputFolder>> {
@@ -103,9 +89,6 @@ pub(crate) fn prepare(folder: Option<PathBuf>) -> AppResult<Option<OutputFolder>
         created,
     };
 
-    let (probe, _file) = output.create_temporary()?;
-    let _ignored = fs::remove_file(probe);
-
     Ok(Some(output))
 }
 
@@ -117,26 +100,19 @@ impl OutputFolder {
     pub(crate) fn write<T>(&mut self, file: OutputFile<T>) -> AppResult<WrittenFile<T>> {
         let name = clean_name(&file.preferred_name)?;
         let final_path = self.unique_destination(&name)?;
-        let (path, mut handle) = self.create_temporary()?;
-        let mut staged = TempFile { path, saved: false };
-
-        handle
-            .write_all(&file.bytes)
-            .and_then(|_| handle.flush())
-            .map_err(|error| AppError::new(format!("cannot write {name}: {error}")))?;
-        drop(handle);
 
         if final_path.is_dir() {
             return Err(AppError::new(format!("{name} is a folder there already")));
         }
-        if final_path.exists() && self.policy == CollisionPolicy::Overwrite {
-            fs::remove_file(&final_path)
-                .map_err(|error| AppError::new(format!("cannot replace {name}: {error}")))?;
-        }
 
-        fs::rename(&staged.path, &final_path)
-            .map_err(|error| AppError::new(format!("cannot save {name}: {error}")))?;
-        staged.saved = true;
+        let mut handle = File::create(&final_path)
+            .map_err(|error| AppError::new(format!("cannot create {name}: {error}")))?;
+
+        if let Err(error) = handle.write_all(&file.bytes).and_then(|_| handle.flush()) {
+            drop(handle);
+            let _ignored = fs::remove_file(&final_path);
+            return Err(AppError::new(format!("cannot write {name}: {error}")));
+        }
 
         Ok(WrittenFile {
             path: final_path,
@@ -162,30 +138,6 @@ impl OutputFolder {
         }
 
         Err(AppError::new("could not find a free output file name"))
-    }
-
-    fn create_temporary(&self) -> AppResult<(PathBuf, File)> {
-        let own_pid = std::process::id();
-
-        for attempt in 0..MAX_TEMP_ATTEMPTS {
-            let name = format!(".mempe-{own_pid}-{attempt}.tmp");
-            let path = self.directory.join(name);
-
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok((path, file)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(AppError::new(format!(
-                        "cannot create a file in {}: {error}",
-                        self.directory.display()
-                    )));
-                }
-            }
-        }
-
-        Err(AppError::new(format!(
-            "could not make a temporary file after {MAX_TEMP_ATTEMPTS} tries"
-        )))
     }
 }
 

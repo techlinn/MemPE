@@ -1,6 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
-use std::sync::Arc;
 
 pub(crate) type NameHints = HashMap<u32, NameHint>;
 
@@ -24,5 +23,4 @@ pub(crate) enum ImportedFunction {
     Ordinal(u16),
     OrdinalFromAddress,
     NameFromAddress,
-    NameFromAddressAmong(Arc<HashSet<String>>),
 }

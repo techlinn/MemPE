@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use iced_x86::{FlowControl, Instruction};
 
 use super::emulator::{
-    CARRY_FLAG, Cpu, OVERFLOW_FLAG, RDX, RSP, SIGN_FLAG, STATUS_FLAGS, ZERO_FLAG,
+    CARRY_FLAG, Cpu, OVERFLOW_FLAG, RDX, RSP, SIGN_FLAG, STATUS_FLAGS, Unmapped, ZERO_FLAG,
 };
 use super::written_memory::Overlay;
 use super::x87::X87;
@@ -202,13 +202,7 @@ impl Probe<'_> {
         let live_from = usize::try_from(cpu.gpr[RSP].checked_sub(cpu.stack_base)?).ok()?;
         let live_stack = cpu.stack.get(live_from..)?.to_vec();
         let flags = cpu.eflags();
-        let stack = cpu.stack_base..cpu.stack_base + PROBE_STACK_SIZE;
-        let writes = cpu
-            .overlay
-            .unwrap_or_default()
-            .into_writes()
-            .filter(|(at, _)| !stack.contains(at))
-            .collect();
+        let writes = cpu.overlay.unwrap_or_default().into_writes().collect();
 
         Some(Outcome {
             regs: cpu.gpr,
@@ -225,7 +219,7 @@ impl Probe<'_> {
         let mut cpu = Cpu::with_stack(self.image, self.base, self.bits, PROBE_STACK_SIZE)?;
         let (stack, mut random) = filled_stack(state)?;
         cpu.overlay = Some(Overlay::default());
-        cpu.unmapped = Some(stack.unmapped);
+        cpu.unmapped = Some(Unmapped::Noise(stack.unmapped));
 
         cpu.stack.copy_from_slice(&stack.bytes);
         cpu.set_eflags(random.next() & STATUS_FLAGS)?;

@@ -3,14 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use iced_x86::{Instruction, Mnemonic};
 
 use super::mutated_function::{Body, End};
-use super::original_instruction::{Simplified, distinct, encoded_length, simplify};
-use super::reassembly::{
-    Habits, Laid, Piece, Style, encode, lay_out, nops, pad_opening_push, retarget_all,
-};
+use super::original_instruction::{Simplified, simplify};
+use super::reassembly::{Piece, encode, lay_out, nops, retarget_all};
 use super::{FUNCTION_ALIGNMENT, Functions, Packed, aligned_or_after_int3, jumps_into};
 use crate::unpack::tables::{SectionKind, append, next_section_rva};
 use crate::unpack::x86::branches::{
-    Branch, REL32_LEN, STATUS_RFLAGS, is_near_immediate, retarget, set_rel32_target,
+    Branch, REL32_LEN, is_near_immediate, retarget, set_rel32_target,
 };
 use crate::unpack::x86::opcodes::{INT3, RET};
 use crate::unpack::x86::{Probe, same_behaviour};
@@ -30,7 +28,6 @@ pub(super) struct Rewrite {
     padding: BTreeSet<u64>,
     chunks: usize,
     unproven: usize,
-    flags_dead: usize,
 }
 
 pub(super) struct UnmutatedRegions {
@@ -43,20 +40,19 @@ impl UnmutatedRegions {
     pub(super) fn leads_to_mutated_code(&self, site: usize) -> bool {
         self.trampolines.contains(&site)
     }
+
+    pub(super) fn handbacks(&self) -> impl Iterator<Item = usize> + '_ {
+        self.rewrites
+            .iter()
+            .filter(|rewrite| rewrite.exact)
+            .map(|rewrite| rewrite.limit)
+    }
 }
 
 pub(super) fn analyse(restored: &[u8], packed: &Packed<'_>) -> UnmutatedRegions {
     let runner = packed.runner();
     let functions = Functions::read(restored, packed.model());
-    let style = Style::of(
-        restored,
-        runner.base,
-        runner.bits,
-        &packed.code,
-        functions.starts(),
-    );
-    let habits = Habits::of(restored, runner.base, runner.bits, &packed.code);
-    let mut regions = found(restored, packed, &functions, style, &habits);
+    let mut regions = found(restored, packed, &functions);
 
     let moved: BTreeMap<u64, u64> = regions
         .rewrites
@@ -109,7 +105,6 @@ pub(super) fn apply(
 
     if unmutated.unexamined > 0 {
         report.fact("mutated_unexamined", unmutated.unexamined);
-        report.fact("mutated_examined_max", MAX_REGIONS);
     }
 
     let left = unmutated.trampolines.len().saturating_sub(placed.len());
@@ -125,10 +120,6 @@ pub(super) fn apply(
 
     let chunks: usize = placed.iter().map(|rewrite| rewrite.chunks).sum();
     let unproven: usize = placed.iter().map(|rewrite| rewrite.unproven).sum();
-    let flags_dead: usize = placed.iter().map(|rewrite| rewrite.flags_dead).sum();
-    if flags_dead > 0 {
-        report.fact("chunks_flags_unmatched", flags_dead);
-    }
     report.inferred(Part::MutatedCode, "same_on_test_inputs");
     if left > 0 {
         report.partly_failed(Part::MutatedCode, "unproven_regions");
@@ -138,13 +129,7 @@ pub(super) fn apply(
     report.fact("chunks_unproven", unproven);
 }
 
-fn found(
-    restored: &[u8],
-    packed: &Packed<'_>,
-    functions: &Functions,
-    style: Style,
-    habits: &Habits,
-) -> UnmutatedRegions {
+fn found(restored: &[u8], packed: &Packed<'_>, functions: &Functions) -> UnmutatedRegions {
     let runner = packed.runner();
     let probe = Probe {
         image: runner.image,
@@ -177,19 +162,9 @@ fn found(
         );
         let rewrite = body.and_then(|body| {
             let extent = extent(packed, &body, site, &starts, functions);
-            rewrite(&probe, &body, site, extent, style, habits)
+            rewrite(&probe, &body, site, extent)
         });
-        let Some(mut rewrite) = rewrite else {
-            continue;
-        };
-
-        let opens_function = functions
-            .containing(site)
-            .is_some_and(|function| function.start == site);
-        if opens_function {
-            pad_opening_push(&mut rewrite.code, style, runner.bits);
-        }
-        regions.rewrites.push(rewrite);
+        regions.rewrites.extend(rewrite);
     }
 
     regions
@@ -218,26 +193,13 @@ pub(super) fn entries(
     swept.chain(starting).collect()
 }
 
-fn rewrite(
-    probe: &Probe<'_>,
-    body: &Body,
-    site: usize,
-    extent: Extent,
-    style: Style,
-    habits: &Habits,
-) -> Option<Rewrite> {
+fn rewrite(probe: &Probe<'_>, body: &Body, site: usize, extent: Extent) -> Option<Rewrite> {
     let loop_heads = body.loop_heads();
     let fall_throughs = body.fall_throughs();
     let mut pieces = BTreeMap::new();
-    let mut choices = Vec::new();
     let mut unproven = 0;
-    let mut flags_dead = 0;
     for (start, block) in &body.blocks {
-        let simplified = simplify_block(probe, &block.code, style, habits).map(|clean| {
-            flags_dead += usize::from(clean.flags_dead);
-            choices.extend(clean.choices.into_iter().map(|choice| (*start, choice)));
-            clean.code
-        });
+        let simplified = simplify_block(probe, &block.code);
         let piece = match (simplified, &block.end) {
             (Some(clean), End::Next(next)) if clean.is_empty() => {
                 match (loop_heads.contains(next), fall_throughs.contains(start)) {
@@ -255,20 +217,8 @@ fn rewrite(
         pieces.insert(*start, piece);
     }
 
-    let choices: Vec<(u64, usize, Vec<Instruction>)> = choices
-        .into_iter()
-        .map(|(start, choice)| {
-            let mut equals = choice.equals;
-            if flags_set_after(body, &pieces, start, choice.at + 1) {
-                equals.extend(choice.flag_free);
-            }
-            (start, choice.at, distinct(equals))
-        })
-        .filter(|(_, _, equals)| equals.len() > 1)
-        .collect();
-
     let laid = lay_out(body, &pieces, probe.bits)?;
-    let mut rewrite = Rewrite {
+    Some(Rewrite {
         site,
         entry: body.entry,
         limit: extent.end,
@@ -277,95 +227,12 @@ fn rewrite(
         padding: laid.padding,
         chunks: body.blocks.len(),
         unproven,
-        flags_dead,
-    };
-    if let Some(fitted) = fitted(&rewrite, extent, body, pieces, &choices, probe) {
-        rewrite.code = fitted.code;
-        rewrite.padding = fitted.padding;
-    }
-    Some(rewrite)
+    })
 }
 
-fn fitted(
-    rewrite: &Rewrite,
-    extent: Extent,
-    body: &Body,
-    mut pieces: BTreeMap<u64, Piece>,
-    choices: &[(u64, usize, Vec<Instruction>)],
-    probe: &Probe<'_>,
-) -> Option<Laid> {
-    let (bytes, continues) = trimmed(rewrite, probe.bits, probe.base)?;
-    let code_end = match continues {
-        true => rewrite.limit,
-        false => extent.code_end?,
-    };
-    let room = code_end.checked_sub(rewrite.site)?;
-    if bytes.len() == room || choices.is_empty() {
-        return None;
-    }
-
-    let length = |insn: &Instruction| isize::try_from(encoded_length(insn, probe.bits)).ok();
-    let mut reachable: BTreeMap<isize, (usize, Vec<usize>)> =
-        BTreeMap::from([(0, (0, Vec::new()))]);
-    for (_, _, equals) in choices {
-        let current = length(equals.first()?)?;
-        let mut next: BTreeMap<isize, (usize, Vec<usize>)> = BTreeMap::new();
-        for (grown, (changes, picks)) in &reachable {
-            for (pick, equal) in equals.iter().enumerate() {
-                let delta = length(equal)? - current;
-                let entry = (
-                    changes + usize::from(pick > 0),
-                    [&picks[..], &[pick]].concat(),
-                );
-                let best = next.entry(grown + delta).or_insert_with(|| entry.clone());
-                if entry.0 < best.0 {
-                    *best = entry;
-                }
-            }
-        }
-        reachable = next;
-    }
-
-    let short = isize::try_from(room).ok()? - isize::try_from(bytes.len()).ok()?;
-    let (_, picks) = reachable.get(&short)?;
-    for ((start, at, equals), pick) in choices.iter().zip(picks) {
-        if let Some(Piece::Code(code)) = pieces.get_mut(start) {
-            *code.get_mut(*at)? = *equals.get(*pick)?;
-        }
-    }
-
-    let laid = lay_out(body, &pieces, probe.bits)?;
-    let fits = Rewrite {
-        code: laid.code.clone(),
-        padding: laid.padding.clone(),
-        ..*rewrite
-    };
-    let (bytes, _) = trimmed(&fits, probe.bits, probe.base)?;
-    (bytes.len() == room).then_some(laid)
-}
-
-struct Choice {
-    at: usize,
-    equals: Vec<Instruction>,
-    flag_free: Vec<Instruction>,
-}
-
-struct CleanBlock {
-    code: Vec<Instruction>,
-    flags_dead: bool,
-    choices: Vec<Choice>,
-}
-
-fn simplify_block(
-    probe: &Probe<'_>,
-    code: &[Instruction],
-    style: Style,
-    habits: &Habits,
-) -> Option<CleanBlock> {
+fn simplify_block(probe: &Probe<'_>, code: &[Instruction]) -> Option<Vec<Instruction>> {
     let is_call = |insn: &Instruction| insn.is_call_near() || insn.is_call_near_indirect();
     let mut clean = Vec::new();
-    let mut flags_dead = false;
-    let mut choices = Vec::new();
 
     for piece in code.split_inclusive(is_call) {
         let (call, around) = match piece.split_last() {
@@ -373,65 +240,13 @@ fn simplify_block(
             _ => (None, piece),
         };
 
-        for mut simplified in segmented(probe, around, habits)? {
-            flags_dead |= simplified.flags_dead;
-            simplified
-                .code
-                .iter_mut()
-                .chain(&mut simplified.alternatives)
-                .chain(&mut simplified.flag_free)
-                .for_each(|insn| style.apply(insn));
-            if let [only] = simplified.code[..] {
-                choices.push(Choice {
-                    at: clean.len(),
-                    equals: [vec![only], simplified.alternatives].concat(),
-                    flag_free: simplified.flag_free,
-                });
-            }
+        for simplified in segmented(probe, around)? {
             clean.extend(simplified.code);
         }
         clean.extend(call);
     }
 
-    Some(CleanBlock {
-        code: clean,
-        flags_dead,
-        choices,
-    })
-}
-
-fn flags_set_after(body: &Body, pieces: &BTreeMap<u64, Piece>, start: u64, from: usize) -> bool {
-    let mut block = start;
-    let mut from = from;
-    let mut seen = BTreeSet::new();
-
-    while seen.insert(block) {
-        let code = match pieces.get(&block) {
-            Some(Piece::Code(code)) => code.get(from..).unwrap_or_default(),
-            _ => &[],
-        };
-        for insn in code {
-            if insn.rflags_read() & STATUS_RFLAGS != 0 {
-                return false;
-            }
-            if insn.is_call_near() || insn.is_call_near_indirect() {
-                return true;
-            }
-            if insn.rflags_modified() & STATUS_RFLAGS == STATUS_RFLAGS {
-                return true;
-            }
-        }
-
-        match body.blocks.get(&block).map(|block| &block.end) {
-            Some(End::Next(next)) => {
-                block = *next;
-                from = 0;
-            }
-            Some(End::Exit(exit)) => return exit.mnemonic() == Mnemonic::Ret,
-            _ => return false,
-        }
-    }
-    false
+    Some(clean)
 }
 
 #[derive(Default)]
@@ -441,8 +256,8 @@ struct Reached {
     stretch: Simplified,
 }
 
-fn segmented(probe: &Probe<'_>, code: &[Instruction], habits: &Habits) -> Option<Vec<Simplified>> {
-    if let Some(whole) = simplify(probe, code, habits) {
+fn segmented(probe: &Probe<'_>, code: &[Instruction]) -> Option<Vec<Simplified>> {
+    if let Some(whole) = simplify(probe, code) {
         return Some(vec![whole]);
     }
 
@@ -459,7 +274,7 @@ fn segmented(probe: &Probe<'_>, code: &[Instruction], habits: &Habits) -> Option
             let Some(before) = best[start].as_ref().map(|reached| reached.cost) else {
                 continue;
             };
-            let Some(stretch) = simplify(probe, &code[start..end], habits) else {
+            let Some(stretch) = simplify(probe, &code[start..end]) else {
                 continue;
             };
             let cost = (
@@ -612,7 +427,6 @@ fn verified(restored: &[u8], patched: &mut [u8], packed: &Packed<'_>, rewrite: &
 struct Extent {
     end: usize,
     exact: bool,
-    code_end: Option<usize>,
 }
 
 fn extent(
@@ -637,17 +451,12 @@ fn extent(
         .filter(|target| *target > site)
         .min();
 
-    let (bound, code_end) = region(packed.image.bytes(), site, starts, functions);
+    let bound = region(packed.image.bytes(), site, starts, functions);
     match continuation {
-        Some(end) if end <= bound => Extent {
-            end,
-            exact: true,
-            code_end: None,
-        },
+        Some(end) if end <= bound => Extent { end, exact: true },
         _ => Extent {
             end: bound,
             exact: false,
-            code_end: code_end.filter(|_| continuation.is_none()),
         },
     }
 }
@@ -657,34 +466,17 @@ pub(super) fn region(
     site: usize,
     starts: &BTreeSet<usize>,
     functions: &Functions,
-) -> (usize, Option<usize>) {
+) -> usize {
     let function = functions.containing(site).map(|function| function.end);
     let next = starts.range(site + 1..).next().copied();
     let padding = function
         .is_none()
         .then(|| padding_after(image, site))
         .flatten();
-    let bound = [function, next, padding]
+    [function, next, padding]
         .into_iter()
         .flatten()
-        .fold(site + MAX_REGION, usize::min);
-
-    let code_end = if [function, padding].contains(&Some(bound)) {
-        Some(bound)
-    } else if next == Some(bound) {
-        Some(padded_from(image, site + REL32_LEN, bound))
-    } else {
-        None
-    };
-    (bound, code_end)
-}
-
-fn padded_from(image: &[u8], floor: usize, end: usize) -> usize {
-    (floor..end)
-        .rev()
-        .take_while(|at| image.get(*at) == Some(&INT3))
-        .last()
-        .unwrap_or(end)
+        .fold(site + MAX_REGION, usize::min)
 }
 
 fn padding_after(image: &[u8], site: usize) -> Option<usize> {

@@ -28,13 +28,13 @@ pub(crate) struct Metered<T> {
 }
 
 pub(crate) fn metered<T>(run: impl FnOnce() -> T) -> Metered<T> {
-    let outer_meter = METER.replace(UNMETERED);
-    let outer_left = LEFT.replace(STEPS_PER_UNPACK);
+    METER.set(UNMETERED);
+    LEFT.set(STEPS_PER_UNPACK);
 
     let result = run();
 
-    let inner = METER.replace(outer_meter);
-    LEFT.set(outer_left);
+    let inner = METER.replace(UNMETERED);
+    LEFT.set(u64::MAX);
     Metered {
         result,
         ran_dry: inner.refused,

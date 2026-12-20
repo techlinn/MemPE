@@ -415,16 +415,6 @@ fn capture_findings(findings: &mut Findings, capture: &dump::CaptureCounts) {
         (skipped.over_budget, Level::Warn, "skipped_memory_budget"),
         (skipped.unreadable, Level::Warn, "skipped_unreadable"),
         (
-            capture.hidden_rejected.uncommitted,
-            Level::Warn,
-            "hidden_uncommitted",
-        ),
-        (
-            capture.hidden_rejected.file_layout,
-            Level::Warn,
-            "hidden_file_layout",
-        ),
-        (
             capture.unknown_protection_images,
             Level::Note,
             "protection_unknown_images",

@@ -1,4 +1,5 @@
 mod demutation;
+mod freed_code;
 mod imports;
 mod layout;
 mod wiped_tables;
@@ -7,6 +8,7 @@ use std::ops::{Range, RangeInclusive};
 
 use iced_x86::{Instruction, OpKind};
 
+use self::freed_code::FreedCode;
 use self::layout::Layout;
 use self::wiped_tables::WipedTables;
 use crate::import_recovery::code_referenced_slots;
@@ -45,14 +47,20 @@ fn original_code(image: &PeImage<'_>) -> Option<Vec<Range<usize>>> {
         .map(|layout| layout.code)
 }
 
-fn loader_bound(image: &PeImage<'_>, origin: &Origin<'_>, layout: &Layout) -> bool {
+// vmp fills the import slots it redirected with junk and leaves the ones code reads as data live
+fn live_slots(image: &PeImage<'_>, origin: &Origin<'_>, layout: &Layout) -> Vec<u32> {
     let kind = image.model().kind;
+    let live = |slot: &usize| {
+        read_pointer(image.bytes(), *slot, kind)
+            .is_ok_and(|value| origin.exports.resolve(value).is_some())
+    };
 
     code_referenced_slots(image, origin.base, std::slice::from_ref(&layout.block))
         .into_iter()
         .filter(|slot| !layout.block.contains(slot))
-        .filter_map(|slot| read_pointer(image.bytes(), slot, kind).ok())
-        .any(|value| origin.exports.resolve(value).is_some())
+        .filter(live)
+        .filter_map(|slot| u32::try_from(slot).ok())
+        .collect()
 }
 
 fn named_code(image: &PeImage<'_>, layout: &Layout, base: usize) -> Vec<usize> {
@@ -94,10 +102,11 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
     let cleaned = demutation::clean_in_place(&mut restored, &layout.code, &payload, &named);
     let code: Vec<Range<usize>> = layout.code.iter().chain(&cleaned.code).cloned().collect();
     let linked = imported_dlls(image);
+    let freed = FreedCode::find(&restored, model, &layout.code, &code);
     let mut found = imports::recover_imports(
         &restored,
         &layout,
-        &code,
+        &freed,
         &cleaned.code,
         &payload,
         origin,
@@ -106,8 +115,8 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
 
     let stubs_confirmed = !found.resolved.is_empty();
     let mutated = !cleaned.functions.is_empty();
-    let bound =
-        !stubs_confirmed && !mutated && layout.vmp_marks && loader_bound(image, origin, &layout);
+    let live_slots = live_slots(image, origin, &layout);
+    let bound = !stubs_confirmed && !mutated && layout.vmp_marks && !live_slots.is_empty();
     let confirmed = stubs_confirmed || (layout.vmp_marks && (mutated || bound));
     if !confirmed {
         return layout.vmp_marks.then(|| {
@@ -141,6 +150,7 @@ fn unpack(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> {
         msvc,
         origin,
         &cleaned.landings,
+        live_slots,
     );
     describe_imports(&mut report, &found, rebuilt.as_ref());
 
@@ -220,8 +230,8 @@ fn describe_mutated(cleaned: &demutation::Cleaned, report: &mut PackerReport) {
     if cleaned.capped > 0 {
         report.fact("functions_capped", cleaned.capped);
     }
-    if cleaned.truncated {
-        report.fact("jump_targets_read_max", demutation::MAX_TARGETS);
+    if cleaned.over_budget > 0 {
+        report.fact("functions_left_work_budget", cleaned.over_budget);
     }
 }
 
@@ -256,7 +266,8 @@ fn describe_imports(
     }
 
     let unpatched = rebuilt.map_or(0, |rebuilt| rebuilt.unpatched);
-    let resolved = found.resolved.len() - unpatched;
+    let stranded = rebuilt.map_or(0, |rebuilt| rebuilt.stranded);
+    let resolved = found.resolved.len().saturating_sub(unpatched + stranded);
     if unpatched > 0 {
         report.partly_failed(Part::Imports, "sites_unpatched");
         report.fact("sites_left_unpatched", unpatched);
@@ -274,8 +285,10 @@ fn describe_imports(
     if !found.virtualized.is_empty() {
         report.fact("imports_vm_only", found.virtualized.len());
     }
-    if found.unresolved.total() > 0 {
+    if found.unresolved.enters_packer_code() {
         report.partly_failed(Part::VmCalls, "sites_left");
+    } else if found.unresolved.total() > 0 {
+        report.partly_failed(Part::Imports, "sites_left");
     }
     if resolved > 0 || !found.unresolved.is_empty() {
         report.fact("sites_rebuilt", resolved);

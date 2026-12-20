@@ -205,8 +205,8 @@ fn find_target(
             console.info(format_args!("waiting for {name}"));
             console.debug("watch", &[format!("name={name}")]);
 
-            let target = process::watch(&name, &mut |notice| {
-                console.warn(&[format!("watch={notice}")]);
+            let target = process::watch(&name, &mut |pid, error| {
+                console.info(format_args!("watch_unreachable={}:{error}", pid.get()));
             })?;
             Ok((target, None))
         }

@@ -1,5 +1,4 @@
 use std::cell::OnceCell;
-use std::cmp::Reverse;
 
 use iced_x86::{Instruction, MemoryOperand, Mnemonic, OpKind};
 
@@ -9,7 +8,6 @@ use super::compiler_encodings::{
     register_immediate, register_memory, register_register, sign_extend, stack_pointer,
     unary_memory, unary_register, zero_extend_memory, zero_extend_register,
 };
-use super::reassembly::Habits;
 use crate::unpack::x86::branches::{is_immediate, signed};
 use crate::unpack::x86::{FlagsAfter, Outcomes, Probe, RSP, Trial, gpr_count, mask};
 
@@ -32,8 +30,6 @@ const UNARY: [Mnemonic; 4] = [Mnemonic::Inc, Mnemonic::Dec, Mnemonic::Neg, Mnemo
 pub(super) struct Simplified {
     pub(super) code: Vec<Instruction>,
     pub(super) flags_dead: bool,
-    pub(super) alternatives: Vec<Instruction>,
-    pub(super) flag_free: Vec<Instruction>,
 }
 
 impl Simplified {
@@ -41,19 +37,7 @@ impl Simplified {
         Self {
             code,
             flags_dead: false,
-            alternatives: Vec::new(),
-            flag_free: Vec::new(),
         }
-    }
-
-    fn choosing(equals: Vec<Instruction>) -> Option<Self> {
-        let equals = distinct(equals);
-        Some(Self {
-            code: vec![*equals.first()?],
-            flags_dead: false,
-            alternatives: equals,
-            flag_free: Vec::new(),
-        })
     }
 
     fn with_flags_dead(self) -> Self {
@@ -64,36 +48,25 @@ impl Simplified {
     }
 }
 
-pub(super) fn simplify(
-    probe: &Probe<'_>,
-    code: &[Instruction],
-    habits: &Habits,
-) -> Option<Simplified> {
+pub(super) fn simplify(probe: &Probe<'_>, code: &[Instruction]) -> Option<Simplified> {
     if code.len() <= 1 {
-        if code.first().is_none_or(|lone| added(probe, lone)) {
+        let Some(lone) = code.first() else {
+            return Some(Simplified::kept(Vec::new()));
+        };
+        if added(probe, lone, FlagsAfter::Live) {
             return Some(Simplified::kept(Vec::new()));
         }
-        let kept = Simplified::kept(code.to_vec());
-        return Some(match Block::new(probe, code) {
-            Some(block) => block.in_the_programs_own_form(kept, habits),
-            None => kept,
-        });
+        if added(probe, lone, FlagsAfter::Dead) {
+            return Some(Simplified::kept(Vec::new()).with_flags_dead());
+        }
+        return Some(Simplified::kept(code.to_vec()));
     }
 
     let block = Block::new(probe, code)?;
-    let found = block
-        .exact(habits)
-        .or_else(|| block.flags_dead(habits))
-        .or_else(|| block.allocation())?;
-
-    let mut simplified = block.in_the_programs_own_form(found, habits);
-    if simplified.code.len() == 1 && !simplified.flags_dead {
-        simplified.flag_free = block
-            .matching(FlagsAfter::Dead, habits)
-            .map(|looser| looser.alternatives)
-            .unwrap_or_default();
-    }
-    Some(simplified)
+    block
+        .exact()
+        .or_else(|| block.flags_dead())
+        .or_else(|| block.allocation())
 }
 
 struct Block<'a> {
@@ -127,7 +100,7 @@ impl<'a> Block<'a> {
         })
     }
 
-    fn exact(&self, habits: &Habits) -> Option<Simplified> {
+    fn exact(&self) -> Option<Simplified> {
         let probe = self.probe;
         let stands_in = |candidate: &Instruction| {
             probe.matches(
@@ -148,44 +121,10 @@ impl<'a> Block<'a> {
             return Some(Simplified::kept(vec![compare]));
         }
 
-        self.matching(FlagsAfter::Live, habits)
+        self.matching(FlagsAfter::Live)
     }
 
-    fn in_the_programs_own_form(&self, found: Simplified, habits: &Habits) -> Simplified {
-        let [only] = found.code[..] else {
-            return found;
-        };
-        if habits.count(&only) > 0 {
-            return found;
-        }
-
-        let probe = self.probe;
-        let equal = |candidate: &Instruction| {
-            habits.count(candidate) > 0
-                && probe.matches(
-                    &self.expected,
-                    std::slice::from_ref(candidate),
-                    FlagsAfter::Dead,
-                )
-        };
-        let mut used: Vec<Instruction> = self
-            .built()
-            .unwrap_or_default()
-            .iter()
-            .copied()
-            .filter(equal)
-            .collect();
-        used.sort_by_key(|candidate| Reverse(habits.count(candidate)));
-        match Simplified::choosing(used) {
-            Some(used) => Simplified {
-                flags_dead: found.flags_dead,
-                ..used
-            },
-            None => found,
-        }
-    }
-
-    fn flags_dead(&self, habits: &Habits) -> Option<Simplified> {
+    fn flags_dead(&self) -> Option<Simplified> {
         let probe = self.probe;
         let live = |candidate: &Instruction| {
             probe.matches(
@@ -201,47 +140,32 @@ impl<'a> Block<'a> {
             return None;
         }
 
-        let mut tiers = [FlagsAfter::Conditions, FlagsAfter::Dead]
+        [FlagsAfter::Conditions, FlagsAfter::Dead]
             .into_iter()
-            .filter_map(|flags| self.matching(flags, habits));
-        let found = tiers.next()?;
-        let equals = match (found.code.len(), tiers.next()) {
-            (1, Some(looser)) => [found.alternatives, looser.alternatives].concat(),
-            _ => return Some(found.with_flags_dead()),
-        };
-        Simplified::choosing(equals).map(Simplified::with_flags_dead)
+            .find_map(|flags| self.matching(flags))
+            .map(Simplified::with_flags_dead)
     }
 
-    fn matching(&self, flags: FlagsAfter, habits: &Habits) -> Option<Simplified> {
+    fn matching(&self, flags: FlagsAfter) -> Option<Simplified> {
         let probe = self.probe;
         if probe.matches(&self.expected, &[], flags) {
             return Some(Simplified::kept(Vec::new()));
         }
 
         let stands_in = |candidate: &Instruction| {
-            (flags == FlagsAfter::Live || !added(probe, candidate))
+            (flags == FlagsAfter::Live || !added(probe, candidate, FlagsAfter::Dead))
                 && probe.matches(&self.expected, std::slice::from_ref(candidate), flags)
         };
-        let preferred = |mut found: Vec<Instruction>| {
-            found.sort_by_key(|insn| {
-                (
-                    Reverse(habits.count(insn)),
-                    encoded_length(insn, probe.bits),
-                )
-            });
+        let shortest = |found: &[Instruction]| {
             found
+                .iter()
+                .copied()
+                .filter(stands_in)
+                .min_by_key(|insn| encoded_length(insn, probe.bits))
         };
 
-        let mut equals = preferred(self.unshifted.iter().copied().filter(stands_in).collect());
-        let built = self
-            .built()
-            .unwrap_or_default()
-            .iter()
-            .copied()
-            .filter(stands_in)
-            .collect();
-        equals.extend(preferred(built));
-        Simplified::choosing(equals)
+        let found = shortest(&self.unshifted).or_else(|| shortest(self.built()?))?;
+        Some(Simplified::kept(vec![found]))
     }
 
     fn allocation(&self) -> Option<Simplified> {
@@ -527,28 +451,18 @@ impl<'a> Candidates<'a> {
     }
 }
 
-fn added(probe: &Probe<'_>, lone: &Instruction) -> bool {
+fn added(probe: &Probe<'_>, lone: &Instruction, flags: FlagsAfter) -> bool {
     let code = std::slice::from_ref(lone);
     !FLAG_ONLY.contains(&lone.mnemonic())
         && probe
             .expected(code)
-            .is_some_and(|expected| probe.matches(&expected, &[], FlagsAfter::Dead))
+            .is_some_and(|expected| probe.matches(&expected, &[], flags))
 }
 
 pub(super) fn encoded_length(insn: &Instruction, bits: u32) -> usize {
     iced_x86::Encoder::new(bits)
         .encode(insn, insn.ip())
         .unwrap_or(usize::MAX)
-}
-
-pub(super) fn distinct(found: Vec<Instruction>) -> Vec<Instruction> {
-    let mut unique = Vec::with_capacity(found.len());
-    for insn in found {
-        if !unique.contains(&insn) {
-            unique.push(insn);
-        }
-    }
-    unique
 }
 
 fn only(mut found: impl Iterator<Item = Instruction>) -> Option<Instruction> {

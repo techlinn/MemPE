@@ -1,17 +1,14 @@
-use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::Arc;
 
+use super::merged_sections::write_entry;
 use super::{NAMED_BY_CONTENTS, Packer, UNPROVEN_FLAGS};
 use crate::pe::RELOCATION_KIND_SHIFT;
-use crate::pe::bytes::{read_u16, read_u32, relocation_block, relocation_words, write_u32};
+use crate::pe::bytes::{read_u16, read_u32, relocation_block, relocation_words};
 use crate::pe::parse::parse_disk_image;
 use crate::pe::{
-    BASERELOC_DIRECTORY, BOUND_IMPORT_DIRECTORY, EXPORT_DIRECTORY, HINT_SIZE,
-    IMPORT_DESCRIPTOR_SIZE, IMPORT_IAT_OFFSET, IMPORT_NAME_OFFSET, MAX_IMPORT_DESCRIPTORS,
-    MAX_IMPORTS, MODULE_ALIGNMENT, PeImage, PeKind, PeModel, RELOCATION_BLOCK_HEADER,
-    RELOCATION_HIGHLOW, RELOCATION_OFFSET_MASK, Rva, TLS_DIRECTORY, TLS_DIRECTORY_PE32,
-    TLS_POINTER_FIELDS, map_disk_image,
+    BASERELOC_DIRECTORY, BOUND_IMPORT_DIRECTORY, EXPORT_DIRECTORY, MODULE_ALIGNMENT, PeImage,
+    PeKind, PeModel, RELOCATION_BLOCK_HEADER, RELOCATION_HIGHLOW, RELOCATION_OFFSET_MASK, Rva,
+    TLS_DIRECTORY, TLS_DIRECTORY_PE32, TLS_POINTER_FIELDS, map_disk_image,
 };
 use crate::unpack::codecs::bitstream::{ByteTags, WordTags};
 use crate::unpack::codecs::call_filter::{self, CallFilter, Stored};
@@ -21,13 +18,13 @@ use crate::unpack::tables::{
     THUNK_SIZE, apply_listed_imports, code_stores_into, export_forwarders, first_section_range,
     iat_filled, iat_start, linker_bounds, linker_export_layout, linker_export_start,
     listed_imports, lowest_leaf_below, name_sections, place, pogo_parts, pogo_sections,
-    pogo_tls_directory, read_c_string, relocate, relocated_fields, relocation_blocks,
-    replace_first_section, resource_layout, restore_load_config, restore_moved_resources,
-    restore_tls, restored_or_cleared, safeseh_field, unique,
+    pogo_tls_directory, relocate, relocated_fields, relocation_blocks, replace_first_section,
+    resource_layout, restore_load_config, restore_moved_resources, restore_tls,
+    restored_or_cleared, safeseh_field, unique,
 };
 use crate::unpack::{
-    ImportedFunction, ModuleImports, Origin, PackerId, PackerReport, Part, Refusal, Step, Unpacked,
-    file_base, find_pattern, find_patterns, hex, need, pattern_at,
+    ModuleImports, Origin, PackerId, PackerReport, Part, Refusal, Step, Unpacked, file_base,
+    find_pattern, find_patterns, hex, need, pattern_at,
 };
 
 const NAME: PackerId = PackerId::PeCompact;
@@ -234,13 +231,10 @@ fn restore(
         report.inferred(Part::CodeAndData, "entry_stub_gone");
     }
 
-    let written = u32::try_from(entry)
-        .ok()
-        .and_then(|entry| write_u32(&mut restored, model.entry_point_offset, entry).ok());
-    need(written, "entry_over_field")?;
+    write_entry(&mut restored, model, entry)?;
     report.restored(Part::EntryPoint);
 
-    let modules = listed_modules(packed, original.as_deref(), &restored, model, from_packed);
+    let modules = listed_modules(packed, original.as_deref(), &restored, from_packed);
     let imports = modules.and_then(|modules| apply_listed_imports(&mut restored, model, modules));
     match (&imports, &original) {
         (Some(_), Some(_)) => report.restored(Part::Imports),
@@ -350,18 +344,13 @@ fn listed_modules(
     packed: &PackedImage,
     original: Option<&[u8]>,
     restored: &[u8],
-    model: &PeModel,
     from_packed: bool,
 ) -> Option<Vec<ModuleImports>> {
-    let import_list = packed.host_field(HOST_IMPORTS);
+    let mut original = original?;
+    let start = packed.host_field(HOST_IMPORTS)?;
 
-    match original {
-        Some(mut original) => import_list.and_then(|start| {
-            let modules = listed_imports(start, &mut original)?;
-            (from_packed || iat_filled(restored, &modules, PeKind::Pe32, true)).then_some(modules)
-        }),
-        None => import_list.and_then(|start| imports_left_in_memory(restored, model, start)),
-    }
+    let modules = listed_imports(start, &mut original)?;
+    (from_packed || iat_filled(restored, &modules, PeKind::Pe32, true)).then_some(modules)
 }
 
 fn rebase_program(
@@ -862,83 +851,6 @@ fn find_handler(bytes: &[u8], model: &PeModel) -> Option<usize> {
     unique(bodies)?.checked_sub(HANDLER_PREFIX)
 }
 
-fn imports_left_in_memory(
-    memory: &[u8],
-    model: &PeModel,
-    start: usize,
-) -> Option<Vec<ModuleImports>> {
-    let mut found = Vec::new();
-    for index in 0..MAX_IMPORT_DESCRIPTORS {
-        let descriptor = start.checked_add(index.checked_mul(IMPORT_DESCRIPTOR_SIZE)?)?;
-        let field =
-            |offset: usize| Some(read_u32(memory, descriptor.checked_add(offset)?).ok()? as usize);
-        let (name, iat) = (field(IMPORT_NAME_OFFSET)?, field(IMPORT_IAT_OFFSET)?);
-        if name == 0 && iat == 0 {
-            break;
-        }
-
-        let module = read_c_string(memory, name)?.0;
-        let slots = (0..MAX_IMPORTS)
-            .take_while(|slot| {
-                read_u32(memory, iat.saturating_add(slot * THUNK_SIZE))
-                    .is_ok_and(|value| value != 0)
-            })
-            .count();
-        found.push((name, module, iat, slots));
-    }
-
-    let listed = Arc::new(leftover_names(
-        memory,
-        model,
-        found.iter().map(|(name, ..)| *name),
-    )?);
-    let modules = found
-        .into_iter()
-        .map(|(_, module, iat, slots)| {
-            Some(ModuleImports {
-                module: Some(module),
-                first_thunk: u32::try_from(iat).ok()?,
-                functions: vec![ImportedFunction::NameFromAddressAmong(Arc::clone(&listed)); slots],
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    (!modules.is_empty()).then_some(modules)
-}
-
-fn leftover_names(
-    memory: &[u8],
-    model: &PeModel,
-    module_names: impl Iterator<Item = usize>,
-) -> Option<HashSet<String>> {
-    let mut holders = Vec::new();
-    for at in module_names {
-        let holder = model
-            .sections
-            .iter()
-            .map(|section| section.range_in(memory))
-            .find(|range| range.contains(&at))?;
-        if !holders.contains(&holder) {
-            holders.push(holder);
-        }
-    }
-
-    let identifier =
-        |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'?' | b'$');
-    let mut names = HashSet::new();
-    for holder in holders {
-        let runs = memory
-            .get(holder)?
-            .split(|byte| !identifier(byte))
-            .filter(|run| run.len() > HINT_SIZE)
-            .flat_map(|run| (0..=HINT_SIZE).filter_map(move |skip| run.get(skip..)))
-            .filter_map(|run| std::str::from_utf8(run).ok())
-            .map(str::to_owned);
-        names.extend(runs);
-    }
-
-    (!names.is_empty()).then_some(names)
-}
-
 fn stored_bytes(stream: &[u8], size: usize) -> Option<&[u8]> {
     (read_u32(stream, 0).ok()? as usize == size).then_some(())?;
     stream.get(STORED_HEADER..STORED_HEADER.checked_add(size)?)
@@ -1211,7 +1123,7 @@ fn restore_exports(restored: &mut [u8], model: &PeModel, end: usize) -> Restorat
 
     match rebuilt {
         Some(()) => Restoration::Inferred("linker_place"),
-        None => Restoration::Failed,
+        None => Restoration::Failed, // the packer's copy stays valid in its kept section
     }
 }
 

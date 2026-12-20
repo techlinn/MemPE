@@ -5,8 +5,8 @@ use iced_x86::{FlowControl, Instruction, Mnemonic};
 
 use super::branches::{fixed_address, is_near_immediate};
 use super::emulator::{
-    Cpu, Gpr, R8, R9, R10, R11, RAX, RBP, RCX, RDX, RSP, SEEDS, X64_ARGUMENTS, agreed, exec_bases,
-    frame_mark, mask, overlaps,
+    Cpu, Gpr, R8, R9, R10, R11, RAX, RBP, RCX, RDX, RSP, SEEDS, Unmapped, X64_ARGUMENTS, agreed,
+    frame_mark, mask,
 };
 use super::run_loop::{Moment, Next, again_or_stop};
 use super::step_budget;
@@ -38,7 +38,6 @@ pub(crate) enum Handover {
     Register(Gpr),
 }
 
-#[derive(PartialEq, Eq)]
 pub(crate) struct HiddenValue {
     pub(crate) handover: Handover,
     pub(crate) value: u64,
@@ -91,17 +90,33 @@ impl StubRunner<'_> {
 
     pub(crate) fn stub_value(&self, site: u64, length: u64) -> Option<HiddenValue> {
         let back = site.checked_add(length)?;
-        self.agreed(|cpu, seed| cpu.stub_value(site, back, seed))
+        let run = |cpu: &mut Cpu<'_>, seed| cpu.stub_value(site, back, seed);
+        let mut runs = self.each_seed(&run);
+        let mut agreed = runs.next()??;
+
+        for run in runs {
+            let run = run?;
+            if run.handover != agreed.handover || run.value != agreed.value {
+                return None;
+            }
+            let same = agreed
+                .data
+                .iter()
+                .zip(&run.data)
+                .take_while(|(a, b)| a == b)
+                .count();
+            agreed.data.truncate(same);
+        }
+        Some(agreed)
     }
 
     pub(crate) fn native_landings(
         &self,
         start: u64,
-        arguments: &[u64],
         native: &[Range<u64>],
         enough: &dyn Fn(&[Landing]) -> bool,
     ) -> Option<Vec<Landing>> {
-        self.agreed(|cpu, seed| cpu.landings(start, arguments, native, enough, seed))
+        self.agreed(|cpu, seed| cpu.landings(start, native, enough, seed))
     }
 
     pub(crate) fn trampoline_target(&self, start: u64, packer: &Range<u64>) -> Option<u64> {
@@ -134,20 +149,9 @@ impl StubRunner<'_> {
         &'s self,
         run: &'s dyn Fn(&mut Cpu<'_>, u64) -> Option<T>,
     ) -> impl Iterator<Item = Option<T>> + 's {
-        let taken = |range: &Range<u64>| {
-            overlaps(range, self.base, self.image.len() as u64)
-                || self
-                    .memory
-                    .overlaps(&(range.start as usize..range.end as usize))
-        };
-
-        let bases = exec_bases(self.bits, taken);
-        bases.into_iter().flat_map(move |(stack, teb)| {
-            SEEDS.into_iter().map(move |seed| {
-                let mut cpu = Cpu::new_exec_at(self.image, self.base, self.bits, stack, teb);
-                cpu.outside = Some(self.memory);
-                run(&mut cpu, seed)
-            })
+        SEEDS.into_iter().map(move |seed| {
+            let mut cpu = Cpu::new_exec(self.image, self.base, self.bits, Some(self.memory))?;
+            run(&mut cpu, seed)
         })
     }
 }
@@ -407,15 +411,14 @@ impl Cpu<'_> {
     fn landings(
         &mut self,
         start: u64,
-        arguments: &[u64],
         native: &[Range<u64>],
         enough: &dyn Fn(&[Landing]) -> bool,
         seed: u64,
     ) -> Option<Vec<Landing>> {
         self.poison_registers(seed);
+        self.unmapped = Some(Unmapped::Zero);
         let frame = self.gpr[RSP];
         self.gpr[RBP] = frame.checked_add(LOCALS_SPACE)?;
-        self.pass_call_arguments(frame, arguments)?;
         let mut found = Vec::new();
         let mut calls = CallStack::default();
         let mut inside = true;

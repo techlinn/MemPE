@@ -106,7 +106,9 @@ fn measure_pages(process: HANDLE, base: usize, size: usize) -> PageCoverage {
         first = first.saturating_add(count);
     }
 
-    coverage.flags.truncate(first);
+    if first < pages {
+        return PageCoverage::default();
+    }
 
     coverage
 }

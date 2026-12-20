@@ -32,7 +32,7 @@ pub(crate) struct ExportStats {
 #[derive(Default)]
 pub(crate) struct ExportIndex {
     addresses: HashMap<usize, Exported>,
-    by_name: HashMap<(String, String), usize>,
+    by_name: HashMap<(String, String), Option<usize>>,
     image_ranges: Vec<Range<usize>>,
     variables: HashSet<usize>,
     stats: ExportStats,
@@ -331,7 +331,10 @@ impl ExportIndex {
             for symbol in &exported.symbols {
                 if let Some(name) = &symbol.name {
                     let key = (symbol.module.to_ascii_lowercase(), name.clone());
-                    self.by_name.entry(key).or_insert(*address);
+                    let known = self.by_name.entry(key).or_insert(Some(*address));
+                    if *known != Some(*address) {
+                        *known = None; // same name at two addresses, e.g. both wow64 ntdlls
+                    }
                 }
             }
         }
@@ -404,7 +407,7 @@ impl ExportIndex {
 
     pub(crate) fn address_of(&self, module: &str, name: &str) -> Option<usize> {
         let key = (module.to_ascii_lowercase(), name.to_owned());
-        self.by_name.get(&key).copied()
+        self.by_name.get(&key).copied().flatten()
     }
 
     pub(crate) fn names_at(&self, address: usize) -> impl Iterator<Item = &str> {

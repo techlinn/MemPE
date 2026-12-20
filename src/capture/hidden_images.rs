@@ -8,7 +8,7 @@ use super::{
 };
 use crate::pe::bytes::read_u32;
 use crate::pe::parse::parse_disk_image;
-use crate::pe::{DOS_LFANEW_OFFSET, DOS_MAGIC, MAX_IMAGE_SIZE, PE_SIGNATURE, PeModel};
+use crate::pe::{DOS_LFANEW_OFFSET, DOS_MAGIC, PE_SIGNATURE, PeModel};
 use crate::process::mapped_file_name;
 use crate::{AppError, AppResult};
 
@@ -85,11 +85,8 @@ pub(super) struct ScannedAllocations {
 }
 
 struct CommittedRun {
-    allocation_base: usize,
     base: usize,
     end: usize,
-    protections: u32,
-    executable: bool,
 }
 
 fn uncovered(start: usize, end: usize, images: &[(usize, usize)]) -> Vec<(usize, usize)> {
@@ -135,23 +132,12 @@ fn committed_runs(
             continue;
         }
 
-        let executable = lasting_protection(region.protect).is_some_and(is_executable);
         let allocation_runs = runs.entry(region.allocation_base).or_default();
 
         for (base, end) in uncovered(region.base, region.end(), &images) {
             match allocation_runs.last_mut() {
-                Some(run) if run.end == base => {
-                    run.end = end;
-                    run.protections |= region.protect;
-                    run.executable |= executable;
-                }
-                _ => allocation_runs.push(CommittedRun {
-                    allocation_base: region.allocation_base,
-                    base,
-                    end,
-                    protections: region.protect,
-                    executable,
-                }),
+                Some(run) if run.end == base => run.end = end,
+                _ => allocation_runs.push(CommittedRun { base, end }),
             }
         }
     }
@@ -190,12 +176,8 @@ pub(super) fn read_allocations(
             skipped = skipped.saturating_add(committed.saturating_sub(size));
             collected.push(RawRegion {
                 base: run.base,
-                allocation_base: run.allocation_base,
                 bytes,
                 unreadable_pages,
-                committed,
-                protections: run.protections,
-                executable: run.executable,
             });
         }
     }
@@ -208,23 +190,9 @@ pub(super) fn read_allocations(
 
 const MAX_NON_IMAGE_RUNS: usize = 4_096;
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct HiddenRejections {
-    pub(crate) uncommitted: usize,
-    pub(crate) file_layout: usize,
-}
-
 pub(super) struct HiddenScan {
     pub(super) found: Vec<(usize, usize)>,
     pub(super) unscanned: usize,
-    pub(super) rejected: HiddenRejections,
-}
-
-enum HiddenCandidate {
-    Mapped(usize),
-    Uncommitted,
-    FileLayout,
-    NotAnImage,
 }
 
 pub(super) fn find_hidden_images(
@@ -235,7 +203,6 @@ pub(super) fn find_hidden_images(
 ) -> AppResult<HiddenScan> {
     let allocation_ends = allocation_extents(regions, executable_allocations)?;
     let mut found = Vec::new();
-    let mut rejected = HiddenRejections::default();
     let mut read_until = BTreeMap::<usize, usize>::new();
     let mut scanned_pages = 0usize;
     let mut unscanned = 0usize;
@@ -283,27 +250,14 @@ pub(super) fn find_hidden_images(
                 continue;
             }
 
-            match hidden_image_at(space, base, allocation_end) {
-                HiddenCandidate::Mapped(available) => {
-                    found.push((base, available));
-                    read_until.insert(region.allocation_base, base.saturating_add(available));
-                }
-                HiddenCandidate::Uncommitted => {
-                    rejected.uncommitted = rejected.uncommitted.saturating_add(1);
-                }
-                HiddenCandidate::FileLayout => {
-                    rejected.file_layout = rejected.file_layout.saturating_add(1);
-                }
-                HiddenCandidate::NotAnImage => {}
+            if let Some(available) = hidden_image_at(space, base, allocation_end) {
+                found.push((base, available));
+                read_until.insert(region.allocation_base, base.saturating_add(available));
             }
         }
     }
 
-    Ok(HiddenScan {
-        found,
-        unscanned,
-        rejected,
-    })
+    Ok(HiddenScan { found, unscanned })
 }
 
 fn allocation_extents(
@@ -329,29 +283,15 @@ fn allocation_extents(
     Ok(ends)
 }
 
-fn hidden_image_at(space: &AddressSpace, base: usize, allocation_end: usize) -> HiddenCandidate {
+fn hidden_image_at(space: &AddressSpace, base: usize, allocation_end: usize) -> Option<usize> {
     let available = allocation_end.saturating_sub(base);
-    let Some(header) = read_headers(space, base, available) else {
-        return HiddenCandidate::NotAnImage;
-    };
-    let Ok(image) = parse_disk_image(&header) else {
-        return HiddenCandidate::NotAnImage;
-    };
+    let header = read_headers(space, base, available)?;
+    let image = parse_disk_image(&header).ok()?;
 
     let declared = image.model().image_size as usize;
-    let Some(mapped) = declared.checked_next_multiple_of(PAGE_SIZE) else {
-        return HiddenCandidate::NotAnImage;
-    };
+    let mapped = declared.checked_next_multiple_of(PAGE_SIZE)?;
 
-    if mapped > available {
-        return HiddenCandidate::Uncommitted;
-    }
-
-    if is_file_layout(&header, image.model()) {
-        return HiddenCandidate::FileLayout;
-    }
-
-    HiddenCandidate::Mapped(mapped)
+    (mapped <= available && !is_file_layout(&header, image.model())).then_some(mapped)
 }
 
 fn read_headers(space: &AddressSpace, base: usize, available: usize) -> Option<Vec<u8>> {
@@ -364,7 +304,7 @@ fn read_headers(space: &AddressSpace, base: usize, available: usize) -> Option<V
 
     let lfanew = usize::try_from(read_u32(&dos, DOS_LFANEW_OFFSET).ok()?).ok()?;
 
-    if lfanew >= available || lfanew > MAX_IMAGE_SIZE {
+    if lfanew >= available || lfanew > MAX_HEADER_READ {
         return None;
     }
 

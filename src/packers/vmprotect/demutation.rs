@@ -7,7 +7,7 @@ use iced_x86::{
     Register, RflagsBits,
 };
 
-use super::imports;
+use super::imports::{self, StubReading};
 use crate::unpack::Origin;
 use crate::unpack::x86::branches::{
     CALL_REL32, JUMP_REL32, REL32_LEN, STATUS_RFLAGS, decode_at, fixed_address, is_near_immediate,
@@ -21,7 +21,8 @@ use crate::unpack::x86::{EntryKind, StubExit, call_returns, entry_kind};
 const GPR_COUNT: usize = 16;
 const UNTRACKED_FLAGS: u32 = RflagsBits::DF | RflagsBits::IF;
 const MAX_INSNS: usize = 20_000;
-pub(super) const MAX_TARGETS: usize = 50_000;
+const MAX_TARGETS: usize = 50_000;
+const MAX_WALKED_INSNS: usize = 4_000_000; // all functions together, bounds a hostile image
 const ALL_BYTES: u8 = 0xFF;
 const SUB_OPCODES: Range<u8> = 0x28..0x2C;
 const TO_XOR: u8 = 8;
@@ -79,10 +80,9 @@ pub(super) struct Payload<'a> {
     origin: &'a Origin<'a>,
     pub(super) bits: u32,
     exits: RefCell<HashMap<u64, StubExit>>,
-    stubs: RefCell<HashMap<(usize, bool), bool>>,
-    apis: RefCell<HashMap<(usize, bool), Option<u64>>>,
+    stubs: RefCell<HashMap<(usize, bool), StubReading>>,
     machines: RefCell<HashMap<u64, EntryKind>>,
-    returning: RefCell<HashMap<u64, bool>>,
+    returning: RefCell<HashMap<(u64, u32, bool), bool>>,
     comes_back: RefCell<HashMap<u64, bool>>,
 }
 
@@ -102,7 +102,6 @@ impl<'a> Payload<'a> {
             bits,
             exits: RefCell::default(),
             stubs: RefCell::default(),
-            apis: RefCell::default(),
             machines: RefCell::default(),
             returning: RefCell::default(),
             comes_back: RefCell::default(),
@@ -132,14 +131,18 @@ impl<'a> Payload<'a> {
         exit
     }
 
-    fn is_import_stub(&self, site: usize, bare: bool) -> bool {
+    fn stub(&self, site: usize, bare: bool) -> StubReading {
         if let Some(known) = self.stubs.borrow().get(&(site, bare)) {
             return *known;
         }
 
-        let stub = imports::is_stub(self.image, self.origin, self.bits, site, bare);
+        let stub = imports::read_stub(self.image, self.origin, self.bits, site, bare);
         self.stubs.borrow_mut().insert((site, bare), stub);
         stub
+    }
+
+    fn is_import_stub(&self, site: usize, bare: bool) -> bool {
+        self.stub(site, bare).is_stub
     }
 
     fn entry_kind(&self, target: u64) -> EntryKind {
@@ -213,13 +216,7 @@ impl<'a> Payload<'a> {
     }
 
     fn stub_api(&self, site: usize, bare: bool) -> Option<u64> {
-        if let Some(known) = self.apis.borrow().get(&(site, bare)) {
-            return *known;
-        }
-
-        let api = imports::stub_target(self.image, self.origin, self.bits, site, bare);
-        self.apis.borrow_mut().insert((site, bare), api);
-        api
+        self.stub(site, bare).api
     }
 
     fn noreturn_api(&self, api: u64) -> bool {
@@ -235,22 +232,18 @@ impl<'a> Payload<'a> {
         let width = self.bits as usize / 8;
         let pointer = fixed_address(insn)
             .and_then(|slot| usize::try_from(slot.checked_sub(self.base())?).ok())
-            .and_then(|slot| self.image.get(slot..slot + width))
-            .map(|raw| {
-                raw.iter()
-                    .rev()
-                    .fold(0u64, |value, byte| value << 8 | u64::from(*byte))
-            });
+            .and_then(|slot| pointer_at(self.image, slot, width));
         pointer.is_some_and(|api| self.noreturn_api(api))
     }
 
     fn never_returns(&self, start: u64, functions: &BTreeSet<u64>, depth: u32) -> bool {
-        if let Some(returns) = self.returning.borrow().get(&start) {
+        let key = (start, depth, functions.is_empty());
+        if let Some(returns) = self.returning.borrow().get(&key) {
             return !*returns;
         }
 
         let never = self.no_ret_reached(start, functions, depth);
-        self.returning.borrow_mut().insert(start, !never);
+        self.returning.borrow_mut().insert(key, !never);
         never
     }
 
@@ -366,7 +359,7 @@ pub(super) struct Cleaned {
     pub(super) code: Vec<Range<usize>>,
     pub(super) capped: usize,
     pub(super) not_compiled: usize,
-    pub(super) truncated: bool,
+    pub(super) over_budget: usize,
     pub(super) landings: HashSet<usize>,
 }
 
@@ -384,84 +377,208 @@ pub(super) fn clean_in_place(
     named: &[usize],
 ) -> Cleaned {
     let base = payload.base();
-    let jumps = jump_targets(payload.image, code, payload);
-    let sites: HashSet<usize> = jumps.iter().map(|(site, _)| *site).collect();
-    let entered: HashSet<u64> = jumps
-        .iter()
-        .map(|(_, target)| base + *target as u64)
-        .collect();
-    let (named_only, any_root) = reached_jumps(payload, code, named);
-    let mut program: HashMap<usize, i64> = referenced(payload, &sites, named)
-        .into_iter()
-        .map(|site| (site, 0))
-        .collect();
-    for (site, pushed) in named_only.jumps.iter().chain(&any_root.jumps) {
-        if let Some(pushed) = pushed {
-            program.entry(*site).or_insert(*pushed);
-        }
-    }
-    let mut machines: BTreeSet<usize> = named_only
-        .machines
-        .into_iter()
-        .chain(any_root.machines)
-        .collect();
-    machines.extend(
-        jumps
+    let mut roots = Roots::find(code, payload, named);
+    let mut walked = Walked::over(&mut roots, code, payload);
+    walked.drop_disputed();
+    let rewritten = rewrite(restored, payload, &walked);
+
+    let in_section = walked
+        .decoded
+        .values()
+        .filter_map(|insn| rva_range(base, insn));
+    Cleaned {
+        functions: roots
+            .functions
             .iter()
-            .filter(|(site, _)| any_root.jumps.contains_key(site) && !program.contains_key(site))
-            .map(|(_, target)| *target)
-            .filter(|target| payload.enters_machine(base + *target as u64)),
-    );
-    let jump_of: HashMap<usize, usize> = jumps.iter().copied().collect();
-    let mut targets = BTreeMap::new();
-    let mut pushed_before: HashMap<u64, i64> = HashMap::new();
-    for (site, target) in jumps.into_iter() {
-        if let Some(pushed) = program.get(&site) {
-            targets.entry(target).or_insert(site);
-            let least = pushed_before.entry(base + target as u64).or_insert(*pushed);
-            *least = (*least).min(*pushed);
-        }
+            .filter_map(|entry| usize::try_from(entry - base).ok())
+            .collect(),
+        machine_entries: roots.machine_entries,
+        junk: rewritten.junk,
+        restored: rewritten.restored,
+        rets_inlined: rewritten.rets_inlined,
+        code: merged(in_section.chain(walked.holes)),
+        capped: walked.capped,
+        not_compiled: walked.not_compiled,
+        over_budget: walked.over_budget,
+        landings: walked
+            .jumps_out
+            .into_iter()
+            .filter(|(jump, _)| !rewritten.written.contains(jump))
+            .filter_map(|(_, target)| usize::try_from(target.checked_sub(base)?).ok())
+            .collect(),
     }
+}
 
-    let mut cleaned = Cleaned {
-        truncated: targets.len() > MAX_TARGETS,
-        machine_entries: machines.into_iter().collect(),
-        ..Cleaned::default()
-    };
+// the mutated functions program code jumps into, and the stack each was entered with
+struct Roots {
+    functions: BTreeSet<u64>,
+    machine_entries: BTreeSet<usize>,
+    pushed_before: HashMap<u64, i64>,
+    jump_of: HashMap<usize, usize>,
+    entered: HashSet<u64>,
+}
 
-    let mut functions = BTreeSet::new();
-    for (target, site) in targets.into_iter().take(MAX_TARGETS) {
-        if payload.is_import_stub(site, false) {
-            continue;
-        }
-        match payload.compiled(base + target as u64) {
-            true => {
-                functions.insert(base + target as u64);
+impl Roots {
+    fn find(code: &[Range<usize>], payload: &Payload<'_>, named: &[usize]) -> Self {
+        let base = payload.base();
+        let jumps = jump_targets(payload.image, code, payload);
+        let sites: HashSet<usize> = jumps.iter().map(|(site, _)| *site).collect();
+        let (named_only, any_root) = reached_jumps(payload, code, named);
+
+        let mut program: HashMap<usize, i64> = referenced(payload, &sites, named)
+            .into_iter()
+            .map(|site| (site, 0))
+            .collect();
+        for (site, pushed) in named_only.jumps.iter().chain(&any_root.jumps) {
+            if let Some(pushed) = pushed {
+                program.entry(*site).or_insert(*pushed);
             }
-            false => _ = cleaned.machine_entries.insert(target),
         }
-    }
 
-    let mut work: Vec<u64> = functions.iter().copied().collect();
-    let mut decoded: BTreeMap<u64, Instruction> = BTreeMap::new();
-    let mut dead: BTreeMap<u64, bool> = BTreeMap::new();
-    let mut landings: HashSet<u64> = HashSet::new();
-    let mut holes: Vec<Range<usize>> = Vec::new();
-    let mut jumps_out: Vec<(u64, u64)> = Vec::new();
-    let in_code = |rva: usize| code.iter().any(|range| range.contains(&rva));
-    let mut program_calls: Vec<usize> = Vec::new();
-    let mut walked: HashSet<usize> = HashSet::new();
-    loop {
-        while let Some(entry) = work.pop() {
-            let function = walk_function(entry, payload, &functions);
-            let pushed = pushed_before.get(&entry).copied().unwrap_or(0);
-            if !keeps_its_stack(&function, entry, pushed, payload.bits) {
-                functions.remove(&entry);
-                cleaned.not_compiled += 1;
+        let mut machine_entries: BTreeSet<usize> = named_only
+            .machines
+            .into_iter()
+            .chain(any_root.machines)
+            .collect();
+        machine_entries.extend(
+            jumps
+                .iter()
+                .filter(|(site, _)| {
+                    any_root.jumps.contains_key(site) && !program.contains_key(site)
+                })
+                .map(|(_, target)| *target)
+                .filter(|target| payload.enters_machine(base + *target as u64)),
+        );
+
+        let mut targets = BTreeMap::new();
+        let mut pushed_before: HashMap<u64, i64> = HashMap::new();
+        for (site, target) in &jumps {
+            if let Some(pushed) = program.get(site) {
+                targets.entry(*target).or_insert(*site);
+                let least = pushed_before
+                    .entry(base + *target as u64)
+                    .or_insert(*pushed);
+                *least = (*least).min(*pushed);
+            }
+        }
+
+        let mut functions = BTreeSet::new();
+        for (target, site) in targets.into_iter().take(MAX_TARGETS) {
+            if payload.is_import_stub(site, false) {
                 continue;
             }
-            holes.extend(in_holes(&function, payload));
-            jumps_out.extend(function.insns.values().filter_map(|insn| {
+            match payload.compiled(base + target as u64) {
+                true => _ = functions.insert(base + target as u64),
+                false => _ = machine_entries.insert(target),
+            }
+        }
+
+        Self {
+            functions,
+            machine_entries,
+            pushed_before,
+            entered: jumps
+                .iter()
+                .map(|(_, target)| base + *target as u64)
+                .collect(),
+            jump_of: jumps.into_iter().collect(),
+        }
+    }
+
+    fn admit(&mut self, payload: &Payload<'_>, site: usize, pushed: i64) -> Option<u64> {
+        let entry = payload.base() + *self.jump_of.get(&site)? as u64;
+        let fresh = !self.functions.contains(&entry)
+            && !payload.is_import_stub(site, false)
+            && payload.compiled(entry);
+        fresh.then_some(())?;
+
+        self.functions.insert(entry);
+        self.pushed_before.insert(entry, pushed);
+        Some(entry)
+    }
+}
+
+// every instruction of the walked functions, and whether each is junk
+#[derive(Default)]
+struct Walked {
+    decoded: BTreeMap<u64, Instruction>,
+    dead: BTreeMap<u64, bool>,
+    landings: HashSet<u64>,
+    holes: Vec<Range<usize>>,
+    jumps_out: Vec<(u64, u64)>,
+    capped: usize,
+    not_compiled: usize,
+    over_budget: usize,
+}
+
+impl Walked {
+    fn over(roots: &mut Roots, code: &[Range<usize>], payload: &Payload<'_>) -> Self {
+        let base = payload.base();
+        let in_code = |rva: usize| code.iter().any(|range| range.contains(&rva));
+        let mut walked = Self::default();
+        let mut work: Vec<u64> = roots.functions.iter().copied().collect();
+        let mut program_calls: Vec<usize> = Vec::new();
+        let mut program_walked: HashSet<usize> = HashSet::new();
+        let mut budget = MAX_WALKED_INSNS;
+
+        loop {
+            while let Some(entry) = work.pop() {
+                if budget == 0 {
+                    walked.over_budget = work.len() + 1;
+                    roots.functions.remove(&entry);
+                    for left in work.drain(..) {
+                        roots.functions.remove(&left);
+                    }
+                    return walked;
+                }
+
+                let function = walk_function(entry, payload, &roots.functions);
+                budget = budget.saturating_sub(function.insns.len());
+                let pushed = roots.pushed_before.get(&entry).copied().unwrap_or(0);
+                if !keeps_its_stack(&function, entry, pushed, payload.bits) {
+                    roots.functions.remove(&entry);
+                    walked.not_compiled += 1;
+                    continue;
+                }
+
+                for (site, callee) in &function.callees {
+                    if !payload.contains(*callee) {
+                        program_calls
+                            .extend(payload.contains(*site).then(|| (callee - base) as usize));
+                        continue;
+                    }
+                    let mutated = !roots.functions.contains(callee)
+                        && roots.entered.contains(callee)
+                        && payload.compiled(*callee)
+                        && !payload.is_import_stub((site - base) as usize, true);
+                    if mutated && roots.functions.insert(*callee) {
+                        work.push(*callee);
+                    }
+                }
+                walked.add(&function, payload);
+            }
+
+            let fresh: Vec<usize> = program_calls
+                .drain(..)
+                .filter(|root| program_walked.insert(*root))
+                .collect();
+            if fresh.is_empty() {
+                return walked;
+            }
+
+            let reached = walk_program(payload, &in_code, fresh.into_iter());
+            roots.machine_entries.extend(reached.machines);
+            for (site, pushed) in reached.jumps {
+                let admitted = pushed.and_then(|pushed| roots.admit(payload, site, pushed));
+                work.extend(admitted);
+            }
+        }
+    }
+
+    fn add(&mut self, function: &Function, payload: &Payload<'_>) {
+        self.holes.extend(in_holes(function, payload));
+        self.jumps_out
+            .extend(function.insns.values().filter_map(|insn| {
                 let branch = matches!(
                     insn.flow_control(),
                     FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
@@ -470,78 +587,59 @@ pub(super) fn clean_in_place(
                 (branch && is_near_immediate(insn) && !payload.contains(target))
                     .then_some((insn.ip(), target))
             }));
-            for (site, callee) in &function.callees {
-                if !payload.contains(*callee) {
-                    program_calls.extend(payload.contains(*site).then(|| (callee - base) as usize));
-                    continue;
-                }
-                let mutated = !functions.contains(callee)
-                    && entered.contains(callee)
-                    && payload.compiled(*callee)
-                    && !payload.is_import_stub((site - base) as usize, true);
-                if mutated && functions.insert(*callee) {
-                    work.push(*callee);
-                }
-            }
 
-            cleaned.capped += usize::from(function.capped);
-            landings.extend(branch_landings(&function));
-            for (at, removable) in removable(&function, payload) {
-                *dead.entry(at).or_insert(true) &= removable;
-                decoded.insert(at, function.insns[&at]);
-            }
-        }
-
-        let roots: Vec<usize> = program_calls
-            .drain(..)
-            .filter(|root| walked.insert(*root))
-            .collect();
-        if roots.is_empty() {
-            break;
-        }
-        let reached = walk_program(payload, &in_code, roots.into_iter());
-        cleaned.machine_entries.extend(reached.machines);
-        for (site, pushed) in reached.jumps {
-            let (Some(pushed), Some(target)) = (pushed, jump_of.get(&site)) else {
-                continue;
-            };
-            let entry = base + *target as u64;
-            if !functions.contains(&entry)
-                && !payload.is_import_stub(site, false)
-                && payload.compiled(entry)
-            {
-                functions.insert(entry);
-                pushed_before.insert(entry, pushed);
-                work.push(entry);
-            }
+        self.capped += usize::from(function.capped);
+        self.landings.extend(branch_landings(function));
+        for (at, removable) in removable(function, payload) {
+            *self.dead.entry(at).or_insert(true) &= removable;
+            self.decoded.insert(at, function.insns[&at]);
         }
     }
-    for at in disputed(&decoded) {
-        dead.insert(at, false);
-        decoded.remove(&at);
+
+    fn drop_disputed(&mut self) {
+        for at in disputed(&self.decoded) {
+            self.dead.insert(at, false);
+            self.decoded.remove(&at);
+        }
     }
 
-    let returns: HashMap<u64, Instruction> = decoded
-        .iter()
-        .filter(|(at, _)| !dead[*at])
+    fn live(&self) -> impl Iterator<Item = (&u64, &Instruction)> {
+        self.decoded.iter().filter(|(at, _)| !self.dead[*at])
+    }
+}
+
+#[derive(Default)]
+struct Rewritten {
+    written: HashSet<u64>,
+    restored: usize,
+    junk: usize,
+    rets_inlined: usize,
+}
+
+fn rewrite(restored: &mut [u8], payload: &Payload<'_>, walked: &Walked) -> Rewritten {
+    let base = payload.base();
+    let Walked {
+        decoded,
+        dead,
+        landings,
+        ..
+    } = walked;
+    let returns: HashMap<u64, Instruction> = walked
+        .live()
         .filter_map(|(at, insn)| Some((*at, returns_at(payload, insn)?)))
         .collect();
+    let mut done = Rewritten::default();
 
-    let mut written: HashSet<u64> = HashSet::new();
-    for (at, insn) in &decoded {
-        if dead[at] {
-            continue;
-        }
-        let span = jump_back(
-            restored, payload, insn, &decoded, &dead, &landings, &returns,
-        );
+    for (_, insn) in walked.live() {
+        let span = jump_back(restored, payload, insn, decoded, dead, landings, &returns);
         if let Some(span) = span {
-            cleaned.restored += 1;
-            written.extend(decoded.range(span).map(|(at, _)| *at));
+            done.restored += 1;
+            done.written.extend(decoded.range(span).map(|(at, _)| *at));
         }
     }
+
     for (at, ret) in &returns {
-        if written.contains(at) {
+        if done.written.contains(at) {
             continue;
         }
         let jump = rva_range(base, &decoded[at]);
@@ -550,12 +648,13 @@ pub(super) fn clean_in_place(
         {
             bytes[..source.len()].copy_from_slice(source);
             nop_fill(&mut bytes[source.len()..]);
-            cleaned.rets_inlined += 1;
-            written.insert(*at);
+            done.rets_inlined += 1;
+            done.written.insert(*at);
         }
     }
-    for (at, insn) in &decoded {
-        if written.contains(at) {
+
+    for (at, insn) in decoded {
+        if done.written.contains(at) {
             continue;
         }
         let Some(range) = rva_range(base, insn) else {
@@ -565,26 +664,14 @@ pub(super) fn clean_in_place(
             true if insn.mnemonic() != Mnemonic::Nop => {
                 if let Some(bytes) = restored.get_mut(range) {
                     nop_fill(bytes);
-                    cleaned.junk += 1;
+                    done.junk += 1;
                 }
             }
-            false if xor_back(restored, range, insn, payload.bits) => cleaned.restored += 1,
+            false if xor_back(restored, range, insn, payload.bits) => done.restored += 1,
             _ => {}
         }
     }
-
-    cleaned.functions = functions
-        .iter()
-        .filter_map(|entry| usize::try_from(entry - base).ok())
-        .collect();
-    let in_section = decoded.values().filter_map(|insn| rva_range(base, insn));
-    cleaned.code = merged(in_section.chain(holes));
-    cleaned.landings = jumps_out
-        .into_iter()
-        .filter(|(jump, _)| !written.contains(jump))
-        .filter_map(|(_, target)| usize::try_from(target.checked_sub(base)?).ok())
-        .collect();
-    cleaned
+    done
 }
 
 fn rva_range(base: u64, insn: &Instruction) -> Option<Range<usize>> {
@@ -977,11 +1064,7 @@ fn reached_jumps(
         .step_by(width)
         .filter(|at| !in_code(*at))
         .filter_map(|at| {
-            let raw = image.get(at..at + width)?;
-            let value = raw
-                .iter()
-                .rev()
-                .fold(0u64, |value, byte| value << 8 | u64::from(*byte));
+            let value = pointer_at(image, at, width)?;
             usize::try_from(value.checked_sub(base)?).ok()
         })
         .collect();
@@ -1060,7 +1143,8 @@ fn walk_program(
             FlowControl::Call => match target {
                 Some(target) if payload.contains(base + target as u64) => {
                     let back = payload.returns_into_program(&insn);
-                    work.extend(back.map(|back| ((back - base) as usize, false, depth)));
+                    let back = back.and_then(|back| usize::try_from(back.checked_sub(base)?).ok());
+                    work.extend(back.map(|back| (back, false, depth)));
                 }
                 _ => work.extend(
                     target
@@ -1095,7 +1179,10 @@ fn gate_behind(payload: &Payload<'_>, start: usize) -> Option<usize> {
 }
 
 fn referenced(payload: &Payload<'_>, sites: &HashSet<usize>, named: &[usize]) -> HashSet<usize> {
-    let program = &payload.image[..payload.start()];
+    let program = payload
+        .image
+        .get(..payload.start())
+        .unwrap_or(payload.image);
     let base = payload.base();
     let width = payload.bits as usize / 8;
     let (Some(&low), Some(&high)) = (sites.iter().min(), sites.iter().max()) else {
@@ -1113,11 +1200,7 @@ fn referenced(payload: &Payload<'_>, sites: &HashSet<usize>, named: &[usize]) ->
         }
     };
     for at in 0..program.len() {
-        let pointer = program.get(at..at + width).map(|raw| {
-            raw.iter()
-                .rev()
-                .fold(0u64, |value, byte| value << 8 | u64::from(*byte))
-        });
+        let pointer = pointer_at(program, at, width);
         if let Some(rva) = pointer.and_then(|value| usize::try_from(value.checked_sub(base)?).ok())
         {
             note(rva);
@@ -1192,14 +1275,45 @@ fn effect(insn: &Instruction, factory: &mut InstructionInfoFactory) -> Effect {
         reads = [ALL_BYTES; GPR_COUNT]; // ltcg callees take args in any register
     }
 
+    let modified = insn.rflags_modified() & STATUS_RFLAGS;
+    let (reads_flags, writes_flags) = match counted_by_register(insn) {
+        true => (insn.rflags_read() & STATUS_RFLAGS | modified, 0), // zero count keeps flags
+        false => (insn.rflags_read() & STATUS_RFLAGS, modified),
+    };
+
     Effect {
         reads,
         defs,
         kills,
-        reads_flags: insn.rflags_read() & STATUS_RFLAGS,
-        writes_flags: insn.rflags_modified() & STATUS_RFLAGS,
+        reads_flags,
+        writes_flags,
         keep: keep || side_effect(insn),
     }
+}
+
+fn pointer_at(bytes: &[u8], at: usize, width: usize) -> Option<u64> {
+    let raw = bytes.get(at..at.checked_add(width)?)?;
+    Some(
+        raw.iter()
+            .rev()
+            .fold(0, |value, byte| value << 8 | u64::from(*byte)),
+    )
+}
+
+fn counted_by_register(insn: &Instruction) -> bool {
+    let count = match insn.mnemonic() {
+        Mnemonic::Shl
+        | Mnemonic::Sal
+        | Mnemonic::Shr
+        | Mnemonic::Sar
+        | Mnemonic::Rol
+        | Mnemonic::Ror
+        | Mnemonic::Rcl
+        | Mnemonic::Rcr => 1,
+        Mnemonic::Shld | Mnemonic::Shrd => 2,
+        _ => return false,
+    };
+    insn.op_count() > count && insn.op_kind(count) == OpKind::Register
 }
 
 fn reads_access(access: OpAccess) -> bool {

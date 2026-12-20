@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use iced_x86::{FlowControl, Instruction, Mnemonic};
 
-use super::branches::{fixed_address, instructions, rel32_target, set_rel32_target};
+use super::branches::{fixed_address, instructions, rel32_target};
 use crate::pe::bytes::read_u32;
 use crate::pe::{PeKind, PeModel};
 use crate::unpack::tables::{Search, sole};
@@ -22,13 +22,11 @@ const MSVC_DLL_ENTRY_X64: &str = hex(concat!(
     "E9 ?? ?? ?? ??",
 ));
 const MSVC_DLL_CALL_X64: usize = 0x1C;
-const MSVC_DLL_DISPATCH_X64: usize = 0x38;
 const MSVC_DLL_ENTRY_X86: &str = hex(concat!(
     "55 8B EC 83 7D 0C 01 75 05 E8 ?? ?? ?? ?? FF 75 10 FF 75 0C FF 75 08 E8 ?? ?? ?? ?? ",
     "83 C4 0C 5D C2 0C 00",
 ));
 const MSVC_DLL_CALL_X86: usize = 9;
-const MSVC_DLL_DISPATCH_X86: usize = 0x17;
 pub(crate) const MSVC_STARTUP_IMPORTS: &[&str] = &[
     "_cexit",
     "_c_exit",
@@ -154,29 +152,29 @@ fn hits(bytes: &[u8], code: &[Range<usize>], pattern: &str) -> Vec<usize> {
 }
 
 fn msvc_entry(bytes: &[u8], code: &[Range<usize>], x64: bool) -> Search<usize> {
-    let (pattern, skip) = if x64 {
-        (MSVC_ENTRY_X64, 0)
-    } else {
-        (MSVC_STUB_X86, 0)
-    };
-    let in_code = |at: usize| code.iter().any(|range| range.contains(&at));
+    let pattern = if x64 { MSVC_ENTRY_X64 } else { MSVC_STUB_X86 };
 
     sole(
-        hits(bytes, code, pattern)
-            .into_iter()
-            .map(|at| at + skip)
-            .filter(|&entry| cookie_initialiser(bytes, entry, x64).is_some_and(in_code)),
+        hits(bytes, code, pattern).into_iter().filter(|&entry| {
+            cookie_initialiser(bytes, entry, x64).is_some_and(|at| in_code(code, at))
+        }),
     )
 }
 
 fn msvc_dll_entry(bytes: &[u8], code: &[Range<usize>], x64: bool) -> Search<usize> {
-    let (pattern, call, _) = startup_stub(x64, true);
-    let in_code = |at: usize| code.iter().any(|range| range.contains(&at));
+    let (pattern, call) = match x64 {
+        true => (MSVC_DLL_ENTRY_X64, MSVC_DLL_CALL_X64),
+        false => (MSVC_DLL_ENTRY_X86, MSVC_DLL_CALL_X86),
+    };
 
     sole(hits(bytes, code, pattern).into_iter().filter(|&entry| {
         rel32_target(bytes, entry + call)
-            .is_some_and(|seeds| in_code(seeds) && sets_cookie(bytes, seeds, x64))
+            .is_some_and(|seeds| in_code(code, seeds) && sets_cookie(bytes, seeds, x64))
     }))
+}
+
+fn in_code(code: &[Range<usize>], at: usize) -> bool {
+    code.iter().any(|range| range.contains(&at))
 }
 
 fn cookie_initialiser(bytes: &[u8], entry: usize, x64: bool) -> Option<usize> {
@@ -188,34 +186,6 @@ fn cookie_initialiser(bytes: &[u8], entry: usize, x64: bool) -> Option<usize> {
         rel32_target(bytes, entry + call).filter(|_| pattern_at(bytes, entry, stub))?;
 
     sets_cookie(bytes, initialiser, x64).then_some(initialiser)
-}
-
-fn startup_stub(x64: bool, dll: bool) -> (&'static str, usize, usize) {
-    match (x64, dll) {
-        (true, false) => (MSVC_ENTRY_X64, MSVC_CALL_X64, MSVC_JUMP_X64),
-        (false, false) => (MSVC_STUB_X86, 0, MSVC_JUMP_X86),
-        (true, true) => (MSVC_DLL_ENTRY_X64, MSVC_DLL_CALL_X64, MSVC_DLL_DISPATCH_X64),
-        (false, true) => (MSVC_DLL_ENTRY_X86, MSVC_DLL_CALL_X86, MSVC_DLL_DISPATCH_X86),
-    }
-}
-
-pub(crate) fn msvc_startup_stub(
-    entry: usize,
-    initialiser: usize,
-    main: usize,
-    x64: bool,
-    dll: bool,
-) -> Option<Vec<u8>> {
-    let (pattern, call, onward) = startup_stub(x64, dll);
-    let mut stub: Vec<u8> = pattern
-        .split_whitespace()
-        .map(|token| u8::from_str_radix(token, 16).unwrap_or_default())
-        .collect();
-
-    let from_entry = |target: usize| target.wrapping_sub(entry);
-    set_rel32_target(&mut stub, call, from_entry(initialiser))?;
-    set_rel32_target(&mut stub, onward, from_entry(main))?;
-    Some(stub)
 }
 
 pub(crate) fn msvc_startup_slots(bytes: &[u8], entry: usize, x64: bool, base: usize) -> Vec<usize> {
@@ -291,12 +261,10 @@ fn mingw_entry_x86(bytes: &[u8], code: &[Range<usize>], subsystem: u16) -> Searc
     let Some(app) = mingw_app_type(subsystem) else {
         return Search::None;
     };
-    let in_code = |at: usize| code.iter().any(|range| range.contains(&at));
-
     sole(hits(bytes, code, MINGW_X86).into_iter().filter(|&entry| {
         bytes.get(entry + MINGW_APP_TYPE_X86) == Some(&app)
             && rel32_target(bytes, entry + MINGW_JUMP_X86)
-                .is_some_and(|main| in_code(main) && takes_startup_lock(bytes, main))
+                .is_some_and(|main| in_code(code, main) && takes_startup_lock(bytes, main))
     }))
 }
 
@@ -343,14 +311,12 @@ fn sets_app_type(bytes: &[u8], body: usize, app: Option<u8>) -> bool {
 }
 
 fn seh_prolog_entry(bytes: &[u8], code: &[Range<usize>], base: usize) -> Search<usize> {
-    let in_code = |at: usize| code.iter().any(|range| range.contains(&at));
-
     sole(
         hits(bytes, code, SEH_PROLOG_START)
             .into_iter()
             .filter(|&entry| {
                 let body = entry + SEH_PROLOG_LEN;
-                rel32_target(bytes, entry + SEH_PROLOG_CALL).is_some_and(in_code)
+                rel32_target(bytes, entry + SEH_PROLOG_CALL).is_some_and(|at| in_code(code, at))
                     && (pattern_at(bytes, body, VC71_OS_VERSION)
                         || checks_managed(bytes, body, base))
             }),
@@ -372,14 +338,13 @@ fn checks_managed(bytes: &[u8], body: usize, base: usize) -> bool {
 }
 
 fn msvc_inlined_entry(bytes: &[u8], code: &[Range<usize>]) -> Search<usize> {
-    let in_code = |at: usize| code.iter().any(|range| range.contains(&at));
-
     sole(
         hits(bytes, code, MSVC_INLINED_X86)
             .into_iter()
             .filter(|&entry| {
-                rel32_target(bytes, entry)
-                    .is_some_and(|cookie| in_code(cookie) && sets_cookie(bytes, cookie, false))
+                rel32_target(bytes, entry).is_some_and(|cookie| {
+                    in_code(code, cookie) && sets_cookie(bytes, cookie, false)
+                })
             }),
     )
 }
@@ -455,7 +420,6 @@ fn init_table(bytes: &[u8], code: &[Range<usize>], table: usize, base: usize) ->
         return false;
     }
 
-    let in_code = |rva: usize| code.iter().any(|range| range.contains(&rva));
     let (mut pointers, mut into_code) = (0usize, 0usize);
     for index in 0..(count as usize).min(DELPHI_UNITS_CHECKED) {
         for half in 0..2 {
@@ -468,7 +432,7 @@ fn init_table(bytes: &[u8], code: &[Range<usize>], table: usize, base: usize) ->
             match (pointer as usize).checked_sub(base) {
                 Some(rva) if rva < bytes.len() => {
                     pointers += 1;
-                    into_code += usize::from(in_code(rva));
+                    into_code += usize::from(in_code(code, rva));
                 }
                 _ => return false,
             }

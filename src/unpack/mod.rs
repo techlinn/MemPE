@@ -161,6 +161,7 @@ pub(crate) enum PackerImports {
         rva: u32,
         size: u32,
         names: NameHints,
+        live_slots: Vec<u32>,
     },
     Unknown,
 }

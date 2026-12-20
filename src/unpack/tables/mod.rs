@@ -16,7 +16,7 @@ pub(crate) use debug_directory::{
 };
 pub(crate) use exception_directory::{
     keep_unwind_within, point_at_kept_exception_table, restore_exception_directory,
-    restore_kept_exception_table, runtime_functions,
+    runtime_functions,
 };
 pub(crate) use exports::{
     export_forwarders, exports_intact, linked_export_directory, linker_export_layout,

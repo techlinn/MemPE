@@ -128,7 +128,9 @@ pub(super) fn scan_import_range(
         offset = offset.saturating_add(width);
 
         if value == 0 || plan.not_an_import(slot) {
-            segments.push(std::mem::take(&mut segment));
+            if segment.entries.len() + segment.unresolved + segment.ambiguous != 0 {
+                segments.push(std::mem::take(&mut segment));
+            }
             continue;
         }
 

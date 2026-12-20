@@ -14,7 +14,7 @@ pub const HELP: &str = r"mempe - Windows PE memory dumper and unpacker
 usage:
   mempe <file>             start an exe or dll, dump it at the original entry point
   mempe -p <pid>           dump a running process
-  mempe -w <name.exe>      wait for a process with that name, then dump it
+  mempe -w <name.exe>      wait for a new process with that name, then dump it
 
 options:
   -d, --debug              print what was detected and done as key=value lines

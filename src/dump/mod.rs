@@ -89,7 +89,6 @@ pub(crate) fn build<'a>(
         locked_bytes: capture.locked_non_image_bytes,
         skipped: capture.skipped,
         raw_bytes_skipped: capture.raw_bytes_skipped,
-        hidden_rejected: capture.hidden_rejected,
         main_base_conflict: capture.main_base_conflict,
         unknown_protection_images: capture
             .images

@@ -40,6 +40,7 @@ pub(crate) fn listed_imports(
     original: &mut impl OriginalBytes,
 ) -> Option<Vec<ModuleImports>> {
     let mut modules = Vec::new();
+    let mut budget = MAX_IMPORTS;
     for index in 0..=MAX_IMPORT_DESCRIPTORS {
         let descriptor = import_rva.checked_add(index.checked_mul(IMPORT_DESCRIPTOR_SIZE)?)?;
         let lookup = original.original_u32(descriptor)? as usize;
@@ -59,7 +60,7 @@ pub(crate) fn listed_imports(
         modules.push(ModuleImports {
             module: Some(module),
             first_thunk: u32::try_from(iat).ok()?,
-            functions: listed_functions(source, original)?,
+            functions: listed_functions(source, original, &mut budget)?,
         });
     }
 
@@ -69,6 +70,7 @@ pub(crate) fn listed_imports(
 fn listed_functions(
     source: usize,
     original: &mut impl OriginalBytes,
+    budget: &mut usize,
 ) -> Option<Vec<ImportedFunction>> {
     let mut functions = Vec::new();
     for slot in 0..=MAX_IMPORTS {
@@ -76,6 +78,7 @@ fn listed_functions(
         if entry == 0 {
             return Some(functions);
         }
+        *budget = budget.checked_sub(1)?;
 
         functions.push(match entry & ORDINAL_FLAG {
             0 => ImportedFunction::Name(

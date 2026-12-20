@@ -1,128 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Range;
+use std::collections::{BTreeMap, BTreeSet};
 
-use iced_x86::{
-    BlockEncoder, BlockEncoderOptions, Code, Instruction, InstructionBlock, Mnemonic, OpKind,
-};
+use iced_x86::{BlockEncoder, BlockEncoderOptions, Code, Instruction, InstructionBlock, Mnemonic};
 
-use super::compiler_encodings::DIRECTIONS;
 use super::mutated_function::{Body, End};
-use crate::unpack::x86::branches::{
-    instructions, is_immediate, is_near_immediate, near_jump, retarget,
-};
-use crate::unpack::x86::opcodes::{PUSH_REG, intel_nop};
+use crate::unpack::x86::branches::{is_near_immediate, near_jump, retarget};
+use crate::unpack::x86::opcodes::intel_nop;
 
 const ALIGNMENT: u64 = 16;
 const PLAIN_NOP: usize = 8; // msvc pads longer nops with operand size prefixes
 const OPERAND_SIZE: u8 = 0x66;
 const LONGEST_NOP: usize = 15;
-
-const REX: u8 = 0x40;
-const LOW_REGISTERS: u8 = 8;
-
-#[derive(Clone, Copy)]
-pub(super) struct Style {
-    reversed: bool,
-    padded_push: bool,
-}
-
-impl Style {
-    pub(super) fn of(
-        image: &[u8],
-        base: u64,
-        bits: u32,
-        code: &[Range<usize>],
-        function_starts: impl Iterator<Item = usize>,
-    ) -> Self {
-        let mut forward = 0usize;
-        let mut reversed = 0usize;
-        let decoded = code
-            .iter()
-            .flat_map(|range| instructions(image, base, bits, range));
-        for insn in decoded.filter(between_registers) {
-            forward += usize::from(DIRECTIONS.iter().any(|(rm_r, _)| *rm_r == insn.code()));
-            reversed += usize::from(DIRECTIONS.iter().any(|(_, r_rm)| *r_rm == insn.code()));
-        }
-
-        let low_push = |byte: &u8| (PUSH_REG..PUSH_REG + LOW_REGISTERS).contains(byte);
-        let mut bare = 0usize;
-        let mut padded = 0usize;
-        for start in function_starts.filter(|_| bits == 64) {
-            match image.get(start..).unwrap_or_default() {
-                [REX, push, ..] if low_push(push) => padded += 1,
-                [push, ..] if low_push(push) => bare += 1,
-                _ => {}
-            }
-        }
-
-        Self {
-            reversed: reversed > forward,
-            padded_push: padded > bare,
-        }
-    }
-
-    pub(super) fn apply(self, insn: &mut Instruction) {
-        let pair = DIRECTIONS
-            .iter()
-            .find(|(rm_r, r_rm)| *rm_r == insn.code() || *r_rm == insn.code());
-        if let Some((rm_r, r_rm)) = pair.filter(|_| between_registers(insn)) {
-            insn.set_code(if self.reversed { *r_rm } else { *rm_r });
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Operand {
-    None,
-    Register,
-    Memory,
-    Immediate(Option<i64>),
-    Other,
-}
-
-pub(super) struct Habits(HashMap<(Mnemonic, Operand, Operand), usize>);
-
-impl Habits {
-    pub(super) fn of(image: &[u8], base: u64, bits: u32, code: &[Range<usize>]) -> Self {
-        let mut forms = HashMap::new();
-        let decoded = code
-            .iter()
-            .flat_map(|range| instructions(image, base, bits, range));
-        for insn in decoded.filter(|insn| !insn.is_invalid()) {
-            *forms.entry(form(&insn)).or_default() += 1;
-        }
-        Self(forms)
-    }
-
-    pub(super) fn count(&self, insn: &Instruction) -> usize {
-        self.0.get(&form(insn)).copied().unwrap_or(0)
-    }
-}
-
-fn form(insn: &Instruction) -> (Mnemonic, Operand, Operand) {
-    let operand = |index: u32| {
-        if index >= insn.op_count() {
-            return Operand::None;
-        }
-        match insn.op_kind(index) {
-            OpKind::Register => Operand::Register,
-            OpKind::Memory => Operand::Memory,
-            OpKind::Immediate64 => Operand::Immediate(None),
-            kind if is_immediate(kind) => {
-                let value = insn.immediate(index) as i64;
-                Operand::Immediate((-1..=1).contains(&value).then_some(value))
-            }
-            _ => Operand::Other,
-        }
-    };
-    (insn.mnemonic(), operand(0), operand(1))
-}
-
-fn between_registers(insn: &Instruction) -> bool {
-    insn.op_count() == 2
-        && insn.op_kind(0) == OpKind::Register
-        && insn.op_kind(1) == OpKind::Register
-}
 
 pub(super) enum Piece {
     Code(Vec<Instruction>),
@@ -314,24 +201,6 @@ fn nop(length: usize) -> Vec<u8> {
     let mut bytes = vec![OPERAND_SIZE; length - plain];
     bytes.extend_from_slice(intel_nop(plain));
     bytes
-}
-
-pub(super) fn pad_opening_push(code: &mut [Instruction], style: Style, bits: u32) {
-    let Some(first) = code.first_mut() else {
-        return;
-    };
-    let one_byte = bits == 64
-        && first.code() == Code::Push_r64
-        && first.op0_register().number() < usize::from(LOW_REGISTERS);
-    if !(style.padded_push && one_byte) {
-        return;
-    }
-
-    let opcode = PUSH_REG + first.op0_register().number() as u8;
-    if let Ok(mut padded) = Instruction::with_declare_byte(&[REX, opcode]) {
-        padded.set_ip(first.ip());
-        *first = padded;
-    }
 }
 
 pub(super) fn retarget_all(code: &mut [Instruction], from: u64, to: u64) {

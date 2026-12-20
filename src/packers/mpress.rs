@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use super::merged_sections::write_entry;
 use super::{NAMED_BY_CONTENTS, Packer, SPLIT_BY_HEADER, UNPROVEN_FLAGS};
 use crate::pe::bytes::{read_pointer, read_u16, read_u32, write_u16, write_u32};
 use crate::pe::parse::{parse_disk_image, parse_memory_image};
@@ -237,10 +238,7 @@ fn restore(
     let mut report = PackerReport::new(NAME, None);
 
     let entry = finished.entry.unwrap_or_default();
-    let written = u32::try_from(entry)
-        .ok()
-        .and_then(|entry| write_u32(&mut restored, model.entry_point_offset, entry).ok());
-    need(written, "entry_over_field")?;
+    write_entry(&mut restored, model, entry)?;
     if finished.entry.is_some() {
         report.restored(Part::EntryPoint);
     }
@@ -885,7 +883,7 @@ fn restore_forwarders(restored: &mut [u8], model: &PeModel, end: usize) -> Resto
 
     match rebuilt {
         Some(()) => Restoration::Restored,
-        None => Restoration::Failed,
+        None => Restoration::Failed, // the packer's copy stays valid in its kept section
     }
 }
 

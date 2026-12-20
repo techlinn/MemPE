@@ -5,44 +5,26 @@ use windows::Win32::System::Memory::{
 };
 
 use super::{AddressSpace, PAGE_SIZE, READ_CHUNK};
-use crate::process::{ACCESS_MASK, MAX_REGIONS, MemoryRegion, query_region};
+use crate::process::{ACCESS_MASK, MAX_REGIONS, MemoryRegion, walk_regions};
 use crate::{AppError, AppResult, win32_status};
 
 pub(super) fn list_regions(handle: HANDLE) -> AppResult<Vec<MemoryRegion>> {
-    let mut regions = Vec::with_capacity(4_096);
-    let mut address = 0usize;
-    for _index in 0..MAX_REGIONS {
-        let Some(region) = query_region(handle, address) else {
-            if regions.is_empty() {
-                return Err(AppError::new(
-                    "VirtualQueryEx listed no memory at all: the process is gone or the handle may not query it",
-                ));
-            }
+    let regions = walk_regions(handle, 0).collect::<Vec<_>>();
+    let stopped_by = unsafe { GetLastError() };
 
-            let error = unsafe { GetLastError() };
-
-            if error != ERROR_INVALID_PARAMETER {
-                return Err(win32_status("VirtualQueryEx", error.0));
-            }
-
-            return Ok(regions);
-        };
-
-        let next = region
-            .base
-            .checked_add(region.size)
-            .ok_or_else(|| AppError::new("virtual memory region address overflowed"))?;
-        if region.size == 0 || next <= address {
-            return Err(AppError::new(
-                "VirtualQueryEx returned the same address twice",
-            ));
-        }
-
-        regions.push(region);
-        address = next;
+    if regions.is_empty() {
+        return Err(AppError::new(
+            "VirtualQueryEx listed no memory at all: the process is gone or the handle may not query it",
+        ));
+    }
+    if regions.len() == MAX_REGIONS {
+        return Err(AppError::new("too many memory regions were returned"));
+    }
+    if stopped_by != ERROR_INVALID_PARAMETER {
+        return Err(win32_status("VirtualQueryEx", stopped_by.0));
     }
 
-    Err(AppError::new("too many memory regions were returned"))
+    Ok(regions)
 }
 
 pub(super) fn regions_in_range(

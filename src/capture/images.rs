@@ -98,29 +98,26 @@ pub(super) fn resolve_main_base(
     }
 
     let drives = DriveMap::read();
-    let wanted = target.path.to_string_lossy().into_owned();
-    let mut by_path = None;
-    let mut by_name = Vec::new();
-    for base in bases {
-        let Some(device) = mapped_file_name(space.handle(), *base) else {
-            continue;
-        };
+    let wanted = target.path.to_string_lossy();
+    let mapped: Vec<(usize, String)> = bases
+        .iter()
+        .filter_map(|base| Some((*base, mapped_file_name(space.handle(), *base)?)))
+        .collect();
 
-        if drives
-            .to_dos(&device)
+    let by_path = mapped.iter().filter(|(_, device)| {
+        drives
+            .to_dos(device)
             .is_some_and(|path| path.eq_ignore_ascii_case(&wanted))
-        {
-            if by_path.is_some() {
-                return None;
-            }
+    });
+    let by_name = mapped
+        .iter()
+        .filter(|(_, device)| basename(device).eq_ignore_ascii_case(&target.name));
+    only(by_path).or_else(|| only(by_name))
+}
 
-            by_path = Some(*base);
-        } else if basename(&device).eq_ignore_ascii_case(&target.name) {
-            by_name.push(*base);
-        }
-    }
-
-    by_path.or_else(|| by_name.first().copied().filter(|_| by_name.len() == 1))
+fn only<'a>(mut found: impl Iterator<Item = &'a (usize, String)>) -> Option<usize> {
+    let (base, _) = found.next()?;
+    found.next().is_none().then_some(*base)
 }
 
 pub(super) fn read_image(

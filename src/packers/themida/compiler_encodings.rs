@@ -4,7 +4,7 @@ use crate::unpack::x86::gpr_count;
 
 const ACCUMULATOR: usize = 0;
 
-pub(super) const DIRECTIONS: [(Code, Code); 36] = {
+const DIRECTIONS: [(Code, Code); 36] = {
     use Code::*;
     [
         (Add_rm8_r8, Add_r8_rm8),

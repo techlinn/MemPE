@@ -128,16 +128,18 @@ fn moved_block(code: &[u8], kind: PeKind, pc: usize) -> Option<Block> {
                 return ends(moved, Some(next as usize));
             }
             FlowControl::IndirectCall => {
-                if instruction.op0_kind() != OpKind::Register {
-                    return None;
+                if reads_stack(&instruction) {
+                    return None; // the pushed return address would shift it
                 }
 
-                let through = match kind {
-                    PeKind::Pe32 => Code::Jmp_rm32,
-                    PeKind::Pe32Plus => Code::Jmp_rm64,
-                };
+                let mut jump = instruction;
+                jump.set_code(match instruction.code() {
+                    Code::Call_rm32 => Code::Jmp_rm32,
+                    Code::Call_rm64 => Code::Jmp_rm64,
+                    _ => return None, // far and 16-bit calls
+                });
                 push_return(&mut moved, kind, next)?;
-                moved.push(Instruction::with1(through, instruction.op0_register()).ok()?);
+                moved.push(jump);
                 return ends(moved, Some(next as usize));
             }
             FlowControl::Exception | FlowControl::XbeginXabortXend => return None,
@@ -149,6 +151,16 @@ fn moved_block(code: &[u8], kind: PeKind, pc: usize) -> Option<Block> {
     }
     moved.push(near_jump(kind.bits(), decoder.ip())?);
     ends(moved, None)
+}
+
+fn reads_stack(call: &Instruction) -> bool {
+    let stack = |register: Register| register.full_register() == Register::RSP;
+
+    match call.op0_kind() {
+        OpKind::Register => stack(call.op0_register()),
+        OpKind::Memory => stack(call.memory_base()) || stack(call.memory_index()),
+        _ => true,
+    }
 }
 
 fn push_return(moved: &mut Vec<Instruction>, kind: PeKind, address: u64) -> Option<()> {
