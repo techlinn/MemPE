@@ -6,8 +6,8 @@ use crate::pe::parse::{map_disk_image, parse_disk_image, parse_memory_image};
 use crate::pe::{
     BASERELOC_DIRECTORY, BOUND_IMPORT_DIRECTORY, EXPORT_DIRECTORY, IMAGE_SCN_CNT_CODE,
     IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_CNT_UNINITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE,
-    IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, MAX_IMPORT_DESCRIPTORS, MAX_IMPORTS, MAX_RELOCATIONS,
-    PeImage, PeKind, PeModel, RELOCATION_HIGHLOW, RESOURCE_DIRECTORY,
+    IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, MAX_IMPORT_DESCRIPTORS, MAX_IMPORTS, MAX_NAME_LENGTH,
+    MAX_RELOCATIONS, PeImage, PeKind, PeModel, RELOCATION_HIGHLOW, RESOURCE_DIRECTORY,
     SECTION_CHARACTERISTICS_OFFSET, SECTION_COUNT_OFFSET, SECTION_HEADER_SIZE, SECTION_NAME_SIZE,
     SECTION_RAW_POINTER_OFFSET, SECTION_RAW_SIZE_OFFSET, SECTION_RVA_OFFSET,
     SECTION_VIRTUAL_SIZE_OFFSET, TLS_CALLBACKS_FIELD, TLS_DIRECTORY, TLS_DIRECTORY_PE32,
@@ -52,7 +52,9 @@ const TLS_PATCH: &str = hex("66 C7 83 57 00 00 00 90 90");
 const TLS_INDEX_PATTERN: &str = hex("89 85");
 const TLS_CALLBACK_PATTERN: &str = hex("BE");
 const TLS_TRAMPOLINE: usize = 0x57;
-const WRAPPER_LEN: usize = 11;
+const WRAPPER_LEN: usize = 10;
+const WRAPPER_RET: usize = 9;
+const MAX_IMPORT_NAME_BYTES: usize = 1 << 20;
 const PAGE_READONLY: u8 = 0x02;
 const PAGE_READWRITE: u8 = 0x04;
 const PAGE_EXECUTE_READ: u8 = 0x20;
@@ -141,7 +143,7 @@ fn original_code(image: &PeImage<'_>, _base: usize) -> Option<Vec<Range<usize>>>
 }
 
 fn detect(image: &PeImage<'_>, origin: &Origin<'_>) -> bool {
-    packed_stage1(origin).is_some() || memory_stage1(image).is_some() || loader_imports(image)
+    packed_stage1(origin).is_some() || memory_stage1(image).is_some()
 }
 
 fn restore(image: &PeImage<'_>, origin: &Origin<'_>) -> Step<Unpacked> {
@@ -160,7 +162,7 @@ fn restore(image: &PeImage<'_>, origin: &Origin<'_>) -> Step<Unpacked> {
     let mut restored = image.bytes().to_vec();
     let unpacked = already_unpacked(image.bytes(), &recovered);
     if !unpacked {
-        overlay_decoded(&mut restored, &recovered.image, stage1.petite_rva)?;
+        overlay_unmatched_blocks(&mut restored, &recovered)?;
     }
 
     unwrap_mangled_iat(&mut restored, origin, &recovered.modules);
@@ -370,6 +372,7 @@ fn parse_imports(
 ) -> Option<(Vec<ModuleImports>, Vec<u32>)> {
     let mut modules = Vec::new();
     let mut thunks = Vec::new();
+    let mut name_bytes = 0usize;
     let mut at = metadata.import_rva;
 
     for _ in 0..MAX_IMPORT_DESCRIPTORS {
@@ -382,17 +385,30 @@ fn parse_imports(
 
         let name_at = metadata.pet_iat_rva.checked_add(dll_off)?;
         let module = read_c_string(packed, name_at)?.0;
+        name_bytes = name_bytes.checked_add(module.len())?;
+        (name_bytes <= MAX_IMPORT_NAME_BYTES && module.len() <= MAX_NAME_LENGTH).then_some(())?;
         let mut functions = Vec::new();
         let mut slot = thunk_rva;
+        let mut terminated = false;
         for _ in 0..MAX_IMPORTS {
             let entry = read_u32(image, slot).ok()?;
             slot = slot.checked_add(4)?;
             if entry >> 1 == 0 {
+                terminated = true;
                 break;
             }
+            if thunks.len() >= MAX_IMPORTS {
+                return None;
+            }
             thunks.push(entry);
-            functions.push(decode_import(image, entry)?);
+            let function = decode_import(image, entry)?;
+            if let ImportedFunction::Name(name) = &function {
+                name_bytes = name_bytes.checked_add(name.len())?;
+                (name_bytes <= MAX_IMPORT_NAME_BYTES).then_some(())?;
+            }
+            functions.push(function);
         }
+        terminated.then_some(())?;
 
         modules.push(ModuleImports {
             module: Some(module),
@@ -472,25 +488,46 @@ fn unswap_relocations(image: &mut [u8], relocs: &[u32], base: usize) -> Option<(
 }
 
 fn already_unpacked(memory: &[u8], recovered: &Recovered) -> bool {
-    recovered.blocks.iter().any(|block| {
-        let length = block.decoded_size.min(16);
-        length > 0
-            && memory.get(block.dst_rva..block.dst_rva.saturating_add(length))
-                == recovered
-                    .image
-                    .get(block.dst_rva..block.dst_rva.saturating_add(length))
-    })
+    let mut saw_code = false;
+    for block in &recovered.blocks {
+        if !matches!(block.protect, PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)
+            || block.decoded_size == 0
+        {
+            continue;
+        }
+        saw_code = true;
+        if !block_matches(memory, recovered, block) {
+            return false;
+        }
+    }
+    saw_code
 }
 
-fn overlay_decoded(restored: &mut [u8], decoded: &[u8], petite_rva: usize) -> Step<()> {
-    let end = petite_rva.min(restored.len()).min(decoded.len());
-    let source = need(decoded.get(..end), "decoded_image_truncated")?;
-    need(
-        restored
-            .get_mut(..end)
-            .map(|slot| slot.copy_from_slice(source)),
-        "restored_image_truncated",
-    )?;
+fn block_matches(memory: &[u8], recovered: &Recovered, block: &Block) -> bool {
+    let end = block.dst_rva.saturating_add(block.decoded_size);
+    memory.get(block.dst_rva..end) == recovered.image.get(block.dst_rva..end)
+}
+
+fn overlay_unmatched_blocks(restored: &mut [u8], recovered: &Recovered) -> Step<()> {
+    for block in &recovered.blocks {
+        if block.decoded_size == 0 || block_matches(restored, recovered, block) {
+            continue;
+        }
+        let end = block
+            .dst_rva
+            .checked_add(block.decoded_size)
+            .ok_or(Refusal("decoded_image_truncated"))?;
+        let source = need(
+            recovered.image.get(block.dst_rva..end),
+            "decoded_image_truncated",
+        )?;
+        need(
+            restored
+                .get_mut(block.dst_rva..end)
+                .map(|slot| slot.copy_from_slice(source)),
+            "restored_image_truncated",
+        )?;
+    }
     Ok(())
 }
 
@@ -517,7 +554,7 @@ fn unwrap_mangled_iat(restored: &mut [u8], origin: &Origin<'_>, modules: &[Modul
 fn unwrap_wrapper(wrapper: &[u8], slot_va: usize) -> Option<u32> {
     let push = *wrapper.first()?;
     let rol = wrapper.get(1 + 4..1 + 4 + 4)?;
-    let ret = *wrapper.get(WRAPPER_LEN - 1)?;
+    let ret = *wrapper.get(WRAPPER_RET)?;
     (push == 0x68 && rol == [0xc1, 0x04, 0x24, ((slot_va + 1) & 0xff) as u8] && ret == 0xc3)
         .then_some(())?;
     let stored = u32::from_le_bytes(wrapper.get(1..5)?.try_into().ok()?);
@@ -1000,7 +1037,10 @@ impl Packer for Petite {
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOCK_ENTRY, parse_blocks, parse_relocations, recover_oep};
+    use super::{
+        BLOCK_ENTRY, WRAPPER_LEN, WRAPPER_RET, parse_blocks, parse_relocations, recover_oep,
+        unwrap_wrapper,
+    };
 
     #[test]
     fn parses_block_table_until_zero_source() {
@@ -1020,12 +1060,37 @@ mod tests {
     }
 
     #[test]
-    fn recovers_oep_from_import_thunks() {
+    fn recovers_oep_from_even_import_thunks() {
         let seed = 0x0000_1000u32;
         let thunks = [0x0000_0002];
+        let edx = seed.wrapping_sub(1).rotate_right(3);
+        let expected = 0xe000u32.wrapping_add(edx).wrapping_add(9) as usize;
+        assert_eq!(recover_oep(0xe000, seed, &thunks), Some(expected));
+        assert_eq!(expected, 0xe000_e208);
+    }
+
+    #[test]
+    fn recovers_oep_from_odd_import_thunks() {
+        let seed = 0x0000_1000u32;
+        let thunks = [0x0000_0003];
         let edx = seed.wrapping_sub(2).rotate_right(3);
         let expected = 0xe000u32.wrapping_add(edx).wrapping_add(9) as usize;
         assert_eq!(recover_oep(0xe000, seed, &thunks), Some(expected));
+        assert_eq!(expected, 0xc000_e208);
+    }
+
+    #[test]
+    fn unwraps_ten_byte_m1_wrapper() {
+        let slot_va = 0x0040_1000usize;
+        let rotate = ((slot_va + 1) & 0xff) as u32;
+        let api = 0x7c80_1234u32;
+        let stored = api.rotate_right(rotate);
+        let mut wrapper = vec![0x68];
+        wrapper.extend_from_slice(&stored.to_le_bytes());
+        wrapper.extend_from_slice(&[0xc1, 0x04, 0x24, rotate as u8, 0xc3]);
+        assert_eq!(wrapper.len(), WRAPPER_LEN);
+        assert_eq!(wrapper.get(WRAPPER_RET).copied(), Some(0xc3));
+        assert_eq!(unwrap_wrapper(&wrapper, slot_va), Some(api));
     }
 
     #[test]
