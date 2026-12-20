@@ -503,19 +503,28 @@ fn already_unpacked(memory: &[u8], recovered: &Recovered) -> bool {
     saw_code
 }
 
+fn block_span(block: &Block) -> usize {
+    if block.decoded_size == 0 {
+        block.virtual_size
+    } else {
+        block.decoded_size
+    }
+}
+
 fn block_matches(memory: &[u8], recovered: &Recovered, block: &Block) -> bool {
-    let end = block.dst_rva.saturating_add(block.decoded_size);
+    let end = block.dst_rva.saturating_add(block_span(block));
     memory.get(block.dst_rva..end) == recovered.image.get(block.dst_rva..end)
 }
 
 fn overlay_unmatched_blocks(restored: &mut [u8], recovered: &Recovered) -> Step<()> {
     for block in &recovered.blocks {
-        if block.decoded_size == 0 || block_matches(restored, recovered, block) {
+        let span = block_span(block);
+        if span == 0 || block_matches(restored, recovered, block) {
             continue;
         }
         let end = block
             .dst_rva
-            .checked_add(block.decoded_size)
+            .checked_add(span)
             .ok_or(Refusal("decoded_image_truncated"))?;
         let source = need(
             recovered.image.get(block.dst_rva..end),
