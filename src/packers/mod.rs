@@ -102,6 +102,13 @@ fn first_unpacked(image: &PeImage<'_>, origin: &Origin<'_>) -> Option<Unpacked> 
     detected
 }
 
+pub(crate) fn detect(
+    image: &PeImage<'_>,
+    origin: &Origin<'_>,
+) -> Option<crate::unpack::PackerReport> {
+    unpack(image, origin).map(|unpacked| unpacked.findings.report)
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum LayoutBasis {
     KnownPacker,

@@ -21,6 +21,7 @@ macro_rules! counters {
 mod capture;
 mod cli;
 mod console;
+mod detect;
 mod dump;
 mod error;
 mod import_recovery;
@@ -44,8 +45,8 @@ use launch::Session;
 use packers::LayoutBasis;
 use process::{ProcessId, TargetProcess};
 use report::{
-    render_analysis, render_capture, render_findings, render_launch, render_output, render_target,
-    render_verdict,
+    render_analysis, render_capture, render_detect, render_findings, render_launch, render_output,
+    render_target, render_verdict,
 };
 
 #[repr(u8)]
@@ -77,9 +78,14 @@ fn start() -> (Console, ExitCode) {
         Ok(Some(request)) => {
             let console = Console::new(request.debug);
             console.banner();
-            process::enable_debug_privilege();
 
-            let code = run(&console, request);
+            let code = match &request.command {
+                Command::Detect(path) => detect_file(&console, path),
+                _ => {
+                    process::enable_debug_privilege();
+                    run(&console, request)
+                }
+            };
             (console, code)
         }
         Err(error) => {
@@ -87,6 +93,19 @@ fn start() -> (Console, ExitCode) {
             console.error(format_args!("{error}"));
             eprintln!("\n{}", cli::HELP);
             (console, Exit::Usage.into())
+        }
+    }
+}
+
+fn detect_file(console: &Console, path: &std::path::Path) -> ExitCode {
+    match detect::inspect(path) {
+        Ok(found) => {
+            render_detect(console, path, &found);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            console.error(format_args!("{error}"));
+            Exit::Failed.into()
         }
     }
 }
@@ -210,5 +229,8 @@ fn find_target(
             })?;
             Ok((target, None))
         }
+        Command::Detect(_) => Err(AppError::new(
+            "--detect reads a file and does not start or attach to a process",
+        )),
     }
 }

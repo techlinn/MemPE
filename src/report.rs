@@ -3,10 +3,12 @@ use std::path::Path;
 
 use crate::capture::{AcquisitionMode, Capture};
 use crate::console::Console;
+use crate::detect::Detection;
 use crate::dump::output_folder::{OutputFolder, WrittenFile};
 use crate::dump::{self, DumpOutcome, DumpSummary};
 use crate::launch::{Method, Reached, Session};
 use crate::packers::LayoutBasis;
+use crate::pe::PeKind;
 use crate::process::TargetProcess;
 use crate::unpack::{PackerId, PackerReport, State};
 
@@ -115,6 +117,52 @@ pub(crate) fn render_verdict(console: &Console, outcome: &DumpOutcome) {
         true => console.done(),
         false => console.partial(&shortfalls),
     }
+}
+
+pub(crate) fn render_detect(console: &Console, path: &Path, found: &Detection) {
+    let role = if found.is_dll { "dll" } else { "exe" };
+    let arch = match found.kind {
+        PeKind::Pe32 => "x86",
+        PeKind::Pe32Plus => "x64",
+    };
+    let kind = found.kind.to_string().to_ascii_lowercase();
+
+    console.info(format_args!("{} {kind} {arch} {role}", file_name(path)));
+    if found.managed {
+        console.info(format_args!(".NET"));
+    }
+
+    match &found.packer {
+        Some(packer) if packer.packer != PackerId::Unidentified => {
+            console.good(format_args!("detected {packer}"));
+        }
+        _ => console.info(format_args!("no packer detected")),
+    }
+
+    console.debug(
+        "detect",
+        &[
+            kv("file", path.display()),
+            kv("kind", kind),
+            kv("arch", arch),
+            kv("role", role),
+            kv("managed", u8::from(found.managed)),
+        ],
+    );
+    match &found.packer {
+        Some(packer) => {
+            let mut fields = vec![kv("id", packer.packer.key())];
+            if let Some(version) = &packer.version {
+                fields.push(kv("version", version));
+            }
+            if !packer.evidence.is_empty() {
+                fields.push(kv("evidence", packer.evidence.join("+")));
+            }
+            console.debug("packer", &fields);
+        }
+        None => console.debug("packer", &[kv("id", "none")]),
+    }
+    console.done();
 }
 
 pub(crate) fn render_output(console: &Console, output: &OutputFolder, outcome: &DumpOutcome) {

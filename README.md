@@ -118,8 +118,16 @@ Or have mempe wait for a program to launch and grab it once it has settled:
 mempe.exe -w target.exe
 ```
 
+Read a file without starting it, and report the PE type and packer:
+
+```text
+mempe.exe --detect target.exe
+mempe.exe -i target.exe
+```
+
 | Option | What it does |
 |---|---|
+| `-i`, `--detect <file>` | Read the file and report its type and packer. The file is not started |
 | `-e`, `--entry-point <rva>` | You already found the OEP? Give its RVA in hex and mempe uses that |
 | `--only <name or base>` | Only write the images you care about. Everything is still captured, so imports resolve the same |
 | `--raw-regions` | Also save executable memory with no PE in it, like shellcode |
@@ -139,7 +147,7 @@ cargo build --release
 ```
 
 > [!CAUTION]
-> When mempe starts a file, the packer's code runs. With `-p` and `-w` the whole program has already run. If it's malware, do this in a VM.
+> When mempe starts a file, the packer's code runs. With `-p` and `-w` the whole program has already run. If it's malware, do this in a VM. `--detect` only reads the file.
 
 ## Limitations
 
