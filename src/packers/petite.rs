@@ -24,7 +24,7 @@ use crate::unpack::{
 };
 
 const NAME: PackerId = PackerId::Petite;
-const VERSION: &str = "2.x";
+const VERSION: &str = "2.4";
 const STAGE1_PATTERN: &str = hex(
     "B8 ?? ?? ?? ?? 60 8D A8 ?? ?? ?? ?? 68 ?? ?? ?? ?? 6A 40 68 00 30 00 00 68 ?? ?? ?? ?? 6A 00 FF 90 ?? ?? ?? ?? 89 44 24 1C BB ?? ?? ?? ?? 8D B5 ?? ?? ?? ?? 8B F8 50 E8 0A 00 00 00 74 07 8B 44 24 24 FF 50 10 C3",
 );
@@ -101,7 +101,6 @@ struct Recovered {
     image: Vec<u8>,
     modules: Vec<ModuleImports>,
     relocs: Vec<u32>,
-    reloc_rva: Option<usize>,
     blocks: Vec<Block>,
     oep: usize,
 }
@@ -190,7 +189,10 @@ fn restore(image: &PeImage<'_>, origin: &Origin<'_>) -> Step<Unpacked> {
         None => report.failed(Part::Imports),
     }
 
-    let relocations = restore_relocations(&mut restored, model, &recovered, packed_image.model());
+    let relocations = restore_relocations(&mut restored, model, &recovered.relocs, &packed_image);
+    if matches!(relocations, Restoration::Failed) {
+        return Err(Refusal("relocation_table_unwritable"));
+    }
     report.record(Part::Relocations, relocations);
 
     restore_tls_directory(&mut restored, model, &packed, &stage1, origin.base);
@@ -204,6 +206,9 @@ fn restore(image: &PeImage<'_>, origin: &Origin<'_>) -> Step<Unpacked> {
         None,
         &mut report,
     );
+
+    // The shared TLS pass can leave a lost directory in the discarded tail.
+    validate_tls(&restored, model, original_end)?;
 
     let exports = restore_exports(&mut restored, model, original_end);
     report.record(Part::Exports, exports);
@@ -289,7 +294,6 @@ fn recover(packed: &[u8], model: &PeModel, stage1: &Stage1, base: usize) -> Opti
         image,
         modules,
         relocs,
-        reloc_rva: metadata.reloc_rva,
         blocks: metadata.blocks,
         oep,
     })
@@ -655,10 +659,35 @@ fn planned_sections(
     }
 
     sections.sort_by_key(|section| section.rva);
-    need(
-        (!sections.is_empty()).then_some(sections),
-        "no_original_sections",
-    )
+    validate_layout(&sections, &recovered.blocks, stage1.petite_rva)?;
+    Ok(sections)
+}
+
+fn validate_layout(sections: &[Planned], blocks: &[Block], image_end: usize) -> Step<()> {
+    if sections.is_empty() {
+        return Err(Refusal("no_original_sections"));
+    }
+    let mut previous_end = 0;
+    for section in sections {
+        if section.rva < previous_end {
+            return Err(Refusal("overlapping_sections"));
+        }
+        previous_end = section
+            .rva
+            .checked_add(section.virtual_size)
+            .filter(|end| *end <= image_end)
+            .ok_or(Refusal("section_outside_image"))?;
+    }
+    // A block skipped because its start was already covered must fit in full.
+    for block in blocks {
+        let index = sections.partition_point(|s| s.rva <= block.dst_rva);
+        let section = need(sections[..index].last(), "block_outside_sections")?;
+        let available = (section.rva + section.virtual_size).saturating_sub(block.dst_rva);
+        if block.virtual_size.max(block.decoded_size) > available {
+            return Err(Refusal("block_outside_sections"));
+        }
+    }
+    Ok(())
 }
 
 fn section_name(protect: u8) -> [u8; 8] {
@@ -695,7 +724,10 @@ fn write_section_table(restored: &mut [u8], model: &PeModel, sections: &[Planned
         .len()
         .checked_mul(SECTION_HEADER_SIZE)
         .ok_or(Refusal("section_table_overflow"))?;
-    let first_rva = first.virtual_address().as_usize();
+    let first_rva = first
+        .virtual_address()
+        .as_usize()
+        .min(need(sections.first(), "no_original_sections")?.rva);
     need(
         table.checked_add(needed).filter(|end| *end <= first_rva),
         "section_table_outside_headers",
@@ -787,63 +819,87 @@ fn write_section_header(restored: &mut [u8], header: usize, section: &Planned) -
 fn restore_relocations(
     restored: &mut [u8],
     model: &PeModel,
-    recovered: &Recovered,
-    packed: &PeModel,
+    relocs: &[u32],
+    packed: &PeImage<'_>,
 ) -> Restoration {
-    if recovered.relocs.is_empty() {
+    if relocs.is_empty() {
         model.clear_directory(restored, BASERELOC_DIRECTORY);
-        return if packed.relocatable(restored) {
+        return if packed.model().relocatable(restored) {
             Restoration::Lost
         } else {
             Restoration::Absent
         };
     }
 
-    let entries: Vec<(u32, u16)> = recovered
-        .relocs
+    let entries: Vec<_> = relocs
         .iter()
-        .copied()
-        .map(|rva| (rva, RELOCATION_HIGHLOW))
+        .map(|&rva| (rva, RELOCATION_HIGHLOW))
         .collect();
-    let Some(table) = relocation_blocks(&entries) else {
-        model.clear_directory(restored, BASERELOC_DIRECTORY);
-        return Restoration::Failed;
-    };
-
-    let place = recovered
-        .reloc_rva
-        .filter(|place| {
-            restored
-                .get(*place..place.saturating_add(table.len()))
-                .is_some()
-        })
-        .or_else(|| packed_reloc_rva(restored, model));
-    let Some(place) = place.filter(|place| {
-        restored
-            .get(*place..place.saturating_add(table.len()))
-            .is_some()
-    }) else {
-        model.clear_directory(restored, BASERELOC_DIRECTORY);
-        return Restoration::Failed;
-    };
-
-    match restored
-        .get_mut(place..place.saturating_add(table.len()))
-        .map(|slot| slot.copy_from_slice(&table))
-        .and_then(|()| model.set_directory(restored, BASERELOC_DIRECTORY, place, table.len()))
+    if relocation_blocks(&entries)
+        .and_then(|table| write_relocation_table(restored, model, packed, &table))
+        .is_some()
     {
-        Some(()) => Restoration::Restored,
-        None => {
-            model.clear_directory(restored, BASERELOC_DIRECTORY);
-            Restoration::Failed
-        }
+        Restoration::Restored
+    } else {
+        model.clear_directory(restored, BASERELOC_DIRECTORY);
+        Restoration::Failed
     }
 }
 
-fn packed_reloc_rva(restored: &[u8], model: &PeModel) -> Option<usize> {
-    model
-        .directory(restored, BASERELOC_DIRECTORY)
-        .map(|directory| directory.rva().as_usize())
+// The compact stream identifies input bytes, not capacity for an expanded table.
+// Only reuse an unchanged, explicitly reserved directory in a retained .reloc.
+fn write_relocation_table(
+    restored: &mut [u8],
+    model: &PeModel,
+    packed: &PeImage<'_>,
+    table: &[u8],
+) -> Option<()> {
+    let reserved = packed
+        .model()
+        .directory(packed.bytes(), BASERELOC_DIRECTORY)?
+        .range();
+    let start = reserved.start;
+    let slot = start..start.checked_add(table.len())?;
+    let rebuilt = parse_memory_image(restored).ok()?;
+    let output = rebuilt.model();
+    if output.salvaged
+        || output.nt_offset != model.nt_offset
+        || output.directory(restored, BASERELOC_DIRECTORY)?.range() != reserved
+        || slot.end > reserved.end
+        || output.header_bytes_in_use(restored, &slot, Some(BASERELOC_DIRECTORY))
+        || !output.sections.iter().any(|section| {
+            let at = section.virtual_address().as_usize();
+            section.name() == b".reloc\0\0"
+                && section.characteristics()
+                    & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_UNINITIALIZED_DATA)
+                    == 0
+                && at <= start
+                && reserved.end <= at.saturating_add(section.mapped_size() as usize)
+        })
+        || restored.get(slot.clone())? != packed.bytes().get(slot.clone())?
+    {
+        return None;
+    }
+
+    model.set_directory(restored, BASERELOC_DIRECTORY, start, table.len())?;
+    restored.get_mut(slot)?.copy_from_slice(table);
+    Some(())
+}
+
+fn validate_tls(bytes: &[u8], model: &PeModel, end: usize) -> Step<()> {
+    let Some(offset) = model.directory_offset(TLS_DIRECTORY) else {
+        return Ok(());
+    };
+    // PeModel::directory treats half-empty entries as absent.
+    let rva = read_u32(bytes, offset).map_err(|_| Refusal("tls_unreadable"))? as usize;
+    let size = read_u32(bytes, offset + 4).map_err(|_| Refusal("tls_unreadable"))? as usize;
+    if rva == 0 && size == 0 {
+        return Ok(());
+    }
+    if rva == 0 || size < TLS_DIRECTORY_PE32 || rva.saturating_add(size) > end.min(bytes.len()) {
+        return Err(Refusal("tls_outside_image"));
+    }
+    Ok(())
 }
 
 fn restore_tls_directory(
@@ -1050,6 +1106,145 @@ mod tests {
         BLOCK_ENTRY, WRAPPER_LEN, WRAPPER_RET, parse_blocks, parse_relocations, recover_oep,
         unwrap_wrapper,
     };
+
+    use super::{
+        BASERELOC_DIRECTORY, Block, Planned, Restoration, TLS_DIRECTORY, TLS_DIRECTORY_PE32,
+        parse_memory_image, restore_relocations, validate_layout, validate_tls,
+    };
+
+    fn planned(rva: usize, virtual_size: usize) -> Planned {
+        Planned {
+            name: [0; 8],
+            rva,
+            virtual_size,
+            characteristics: 0,
+        }
+    }
+
+    #[test]
+    fn layout_accepts_adjacent_sections_and_rejects_overlap_or_overflow() {
+        let mut sections = [planned(0x1000, 0x1000), planned(0x2000, 0x1000)];
+        assert!(validate_layout(&sections, &[], 0x3000).is_ok());
+        assert!(validate_layout(&sections, &[], 0x2fff).is_err());
+        sections[0].virtual_size += 1;
+        assert!(validate_layout(&sections, &[], 0x3000).is_err());
+        assert!(validate_layout(&[planned(1, usize::MAX)], &[], usize::MAX).is_err());
+    }
+
+    #[test]
+    fn covered_block_must_fit_in_one_section() {
+        let sections = [planned(0x1000, 0x1000), planned(0x2000, 0x1000)];
+        let mut blocks = [Block {
+            src_rva: 0,
+            dst_rva: 0x1ff0,
+            virtual_size: 16,
+            decoded_size: 16,
+            filtered: false,
+            protect: 0,
+        }];
+        assert!(validate_layout(&sections, &blocks, 0x3000).is_ok());
+        blocks[0].decoded_size += 1;
+        assert!(validate_layout(&sections, &blocks, 0x3000).is_err());
+    }
+
+    // A data-only PE32 memory image with one reserved directory. Never executed.
+    fn fixture(capacity: u32) -> Vec<u8> {
+        let mut bytes = vec![0; 0x2000];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let optional = 0x98;
+        let section = optional + 0xe0;
+        let reloc = optional + 96 + BASERELOC_DIRECTORY * 8;
+        for (at, value) in [(0x84, 0x14cu16), (0x86, 1), (0x94, 0xe0), (optional, 0x10b)] {
+            bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, value) in [
+            (0x3c, 0x80),
+            (optional + 32, 0x1000),
+            (optional + 36, 0x200),
+            (optional + 56, 0x2000),
+            (optional + 60, 0x200),
+            (optional + 92, 16),
+            (reloc, 0x1000),
+            (reloc + 4, capacity),
+            (section + 8, 0x200),
+            (section + 12, 0x1000),
+            (section + 16, 0x200),
+            (section + 20, 0x1000),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[section..section + 6].copy_from_slice(b".reloc");
+        bytes
+    }
+
+    #[test]
+    fn tls_directory_must_fit_before_discarded_tail() -> crate::AppResult<()> {
+        let mut bytes = fixture(16);
+        let model = parse_memory_image(&bytes)?.into_model();
+        assert!(validate_tls(&bytes, &model, 0x1200).is_ok());
+        for (at, size, valid) in [
+            (0x1200 - TLS_DIRECTORY_PE32, TLS_DIRECTORY_PE32, true),
+            (0x1201 - TLS_DIRECTORY_PE32, TLS_DIRECTORY_PE32, false),
+            (0x1200, TLS_DIRECTORY_PE32, false),
+            (0x1200, 0, false),
+            (0, TLS_DIRECTORY_PE32, false),
+            (0x1100, TLS_DIRECTORY_PE32 - 1, false),
+        ] {
+            assert!(
+                model
+                    .set_directory(&mut bytes, TLS_DIRECTORY, at, size)
+                    .is_some()
+            );
+            assert_eq!(validate_tls(&bytes, &model, 0x1200).is_ok(), valid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relocation_failure_preserves_payload() -> crate::AppResult<()> {
+        for (capacity, changed, conflict) in [
+            (0, false, false),
+            (11, false, false),
+            (16, true, false),
+            (16, false, true),
+            (0x201, false, false),
+        ] {
+            let source = fixture(capacity);
+            let packed = parse_memory_image(&source)?;
+            let model = packed.model();
+            let mut bytes = source.clone();
+            if changed {
+                bytes[0x100b] = 0xaa;
+            }
+            if conflict {
+                assert!(
+                    model
+                        .set_directory(&mut bytes, TLS_DIRECTORY, 0x100b, 24)
+                        .is_some()
+                );
+            }
+            let before = bytes.clone();
+            let result = restore_relocations(&mut bytes, model, &[0x1100], &packed);
+            assert!(matches!(result, Restoration::Failed));
+            assert_eq!(bytes[0x1000..], before[0x1000..]);
+            assert!(model.directory(&bytes, BASERELOC_DIRECTORY).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn relocation_exact_fit_preserves_neighbor() -> crate::AppResult<()> {
+        let source = fixture(12);
+        let packed = parse_memory_image(&source)?;
+        let mut bytes = source.clone();
+        bytes[0x100c] = 0xaa;
+        let result = restore_relocations(&mut bytes, packed.model(), &[0x1100], &packed);
+        assert!(matches!(result, Restoration::Restored));
+        assert_ne!(bytes[0x1000..0x100c], source[0x1000..0x100c]);
+        assert_eq!(bytes[0x100c], 0xaa);
+        Ok(())
+    }
 
     #[test]
     fn parses_block_table_until_zero_source() {
