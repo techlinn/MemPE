@@ -15,6 +15,8 @@ usage:
   mempe <file>             start an exe or dll, dump it at the original entry point
   mempe -p <pid>           dump a running process
   mempe -w <name.exe>      wait for a new process with that name, then dump it
+  mempe -i <file>          read a file and report its type and packer
+  mempe --detect <file>    same as -i
 
 options:
   -d, --debug              print what was detected and done as key=value lines
@@ -76,6 +78,7 @@ pub enum Command {
     Launch(PathBuf),
     Pid(NonZeroU32),
     Watch(String),
+    Detect(PathBuf),
 }
 
 pub fn parse<I>(args: I) -> AppResult<Option<Request>>
@@ -91,19 +94,21 @@ where
     let mut args = args.into_iter();
     let option = args
         .next()
-        .ok_or_else(|| AppError::new("missing a file, -p, -w, or -h"))?;
+        .ok_or_else(|| AppError::new("missing a file, -p, -w, -i, or -h"))?;
 
     let command = if !option.to_string_lossy().starts_with('-') {
         parse_file(option).map(Command::Launch)?
-    } else if option == "-p" || option == "-w" {
+    } else if option == "-p" || option == "-w" || option == "-i" || option == "--detect" {
         let value = args
             .next()
             .ok_or_else(|| AppError::new(format!("{} needs a value", option.to_string_lossy())))?;
 
         if option == "-p" {
             parse_pid(value).map(Command::Pid)?
-        } else {
+        } else if option == "-w" {
             parse_watch_name(value).map(Command::Watch)?
+        } else {
+            parse_file(value).map(Command::Detect)?
         }
     } else {
         return Err(AppError::new(format!(
@@ -117,6 +122,9 @@ where
         return Err(AppError::new(
             "--timeout only applies when mempe starts the file itself",
         ));
+    }
+    if matches!(command, Command::Detect(_)) {
+        reject_detect_options(&options)?;
     }
 
     Ok(Some(Request {
@@ -148,7 +156,7 @@ fn move_command_first(args: &mut [OsString]) {
         }
 
         let length = match arg.to_string_lossy().as_ref() {
-            "-p" | "-w" => 2,
+            "-p" | "-w" | "-i" | "--detect" => 2,
             text if !text.starts_with('-') => 1,
             _ => {
                 index += 1;
@@ -270,6 +278,23 @@ fn parse_trailing_options(args: &mut impl Iterator<Item = OsString>) -> AppResul
     }
 
     Ok(options)
+}
+
+fn reject_detect_options(options: &Options) -> AppResult<()> {
+    if options.entry_point.is_some() {
+        return Err(AppError::new("--entry-point does not apply to --detect"));
+    }
+    if options.only.is_some() {
+        return Err(AppError::new("--only does not apply to --detect"));
+    }
+    if options.raw_regions {
+        return Err(AppError::new("--raw-regions does not apply to --detect"));
+    }
+    if options.folder.is_some() {
+        return Err(AppError::new("--output does not apply to --detect"));
+    }
+
+    Ok(())
 }
 
 fn once<T>(slot: &Option<T>, option: &str) -> AppResult<()> {
